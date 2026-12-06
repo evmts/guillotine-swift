@@ -296,21 +296,67 @@ final class EVMTests: XCTestCase {
         }
     }
 
-    func testAnalyzerFusesAndResolvesJumps() {
+    func testCompilerFusesBlocksAndLinksLazily() {
         let evm = EVM(fork: .osaka)
         // PUSH1 4; JUMP; INVALID; JUMPDEST; PUSH1 1; PUSH1 2; ADD; ISZERO; PUSH1 4; JUMPI; STOP
         let code = Code(hexToBytes("600456fe5b600160020115600457" + "00")!)
-        let schedule = evm.analyze(code)
-        let ops = (0..<schedule.count).map { schedule.items[$0].op }
-        XCTAssertEqual(ops, [.block, .jumpStatic, .block, .pushSmall, .addImm, .iszeroJumpi, .block, .stop])
-        // Both jumps point at the JUMPDEST's block header.
-        XCTAssertEqual(schedule.items[1].imm, 2)
-        XCTAssertEqual(schedule.items[5].imm, 2)
-        // First block: PUSH1 + JUMP = 3 + 8. Second: JUMPDEST + 2 PUSH + ADD + ISZERO + PUSH + JUMPI.
-        XCTAssertEqual(schedule.items[0].b, 11)
-        XCTAssertEqual(schedule.items[2].b, 1 + 3 + 3 + 3 + 3 + 3 + 10)
-        XCTAssertEqual(schedule.jumpMap[4], 2)
-        XCTAssertEqual(schedule.jumpMap[0], -1)
+        let schedule = Schedule()
+        // The entry run stops at the first terminator: one block holding the fused PUSH+JUMP.
+        let entry = evm.compile(code, schedule, from: 0)
+        XCTAssertEqual(schedule.itemCount, 2)
+        XCTAssertEqual(entry[0].op, .block)
+        XCTAssertEqual(entry[0].b, 11)
+        XCTAssertEqual(entry[1].op, .jumpStatic)
+        XCTAssertEqual(entry[1].a, 0)
+        XCTAssertEqual(entry[1].imm, 4)
+        XCTAssertNil(schedule.lookup(4))
+        // The jump target compiles on demand: JUMPDEST + 2 PUSH + ADD + ISZERO + PUSH + JUMPI, then STOP.
+        XCTAssertTrue(code.validateJumpdest(4))
+        let target = evm.compile(code, schedule, from: 4)
+        let ops = (0..<5).map { target[$0].op }
+        XCTAssertEqual(ops, [.block, .pushSmall, .addImm, .iszeroJumpi, .block])
+        XCTAssertEqual(target[0].b, 1 + 3 + 3 + 3 + 3 + 3 + 10)
+        XCTAssertEqual(target[5].op, .stop)
+        XCTAssertEqual(schedule.lookup(4), target)
+        XCTAssertEqual(schedule.lookup(0), entry)
+    }
+
+    func testLocalJumpdestValidation() {
+        // 0x5B bytes inside PUSH data are not destinations, wherever the scan starts.
+        let code = Code(hexToBytes("7f" + String(repeating: "5b", count: 32) + "5b" + "615b5b" + "5b" + "60" + "5b" + "5b00")!)
+        var valid = [Int]()
+        for pc in 0..<code.count where code.validateJumpdest(pc) { valid.append(pc) }
+        XCTAssertEqual(valid, [33, 37, 40])
+        // Agrees with a full scan on a contract with many PUSH32 runs.
+        var bytes = [UInt8]()
+        for i in 0..<400 {
+            bytes.append(UInt8(0x60 + (i * 7) % 32))
+            for j in 0..<((i * 7) % 32 + 1) { bytes.append(j % 3 == 0 ? 0x5B : UInt8(0x60 + (i + j) % 32)) }
+            bytes.append(0x5B)
+        }
+        var expected = [Int]()
+        var i = 0
+        while i < bytes.count {
+            if bytes[i] == 0x5B { expected.append(i) }
+            if bytes[i] >= 0x60 && bytes[i] <= 0x7F { i += Int(bytes[i]) - 0x5F }
+            i += 1
+        }
+        let big = Code(bytes)
+        var found = [Int]()
+        for pc in stride(from: bytes.count - 1, through: 0, by: -1) where big.validateJumpdest(pc) { found.append(pc) }
+        XCTAssertEqual(found.reversed(), expected)
+    }
+
+    func testOnStackReplacementKeepsResults() {
+        // A 200-iteration loop: adaptive starts on Tier 0 and moves to Tier 1 mid-frame.
+        let code = "5f60c85b809101906001900380600357505f5260205ff3"
+        let baseline = execute(code, tier: .baseline)
+        let adaptive = execute(code, tier: .adaptive)
+        XCTAssertTrue(adaptive.result.success)
+        XCTAssertEqual(word(adaptive), UInt256(20100))
+        XCTAssertEqual(adaptive.result.gasUsed, baseline.result.gasUsed)
+        XCTAssertNotNil(adaptive.evm.state.accounts[adaptive.evm.state.accountIndex(target)].code?.schedule)
+        XCTAssertNil(baseline.evm.state.accounts[baseline.evm.state.accountIndex(target)].code?.schedule)
     }
 }
 

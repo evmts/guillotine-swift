@@ -340,6 +340,7 @@ extension EVM {
                 f.pointee.caller = tx.sender
                 f.pointee.value = tx.value
                 f.pointee.isStatic = false
+                selectTier(f)
                 exit = runFrames(0)
                 if exit == .stop || exit == .ret {
                     let count = exit == .ret ? f.pointee.outSize : 0

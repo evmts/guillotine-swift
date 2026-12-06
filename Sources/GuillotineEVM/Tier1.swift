@@ -13,27 +13,30 @@ enum Op: UInt8 {
     case pop, mload, mstore, mstore8, sload, sstore, jump, jumpi, msize, gas, tload, tstore, mcopy, push0
     /// PUSH of a value that fits in 64 bits (inline immediate); also PC.
     case pushSmall
-    /// PUSH of a wider value (constant pool index).
+    /// PUSH of a wider value: the 32-byte constant occupies the next two schedule slots.
     case pushBig
     case dup, swap, log
     case create, create2, call, callcode, delegatecall, staticcall, ret, revert, selfdestruct
 
-    // Static jump resolution.
-    /// PUSH+JUMP to a valid JUMPDEST: `imm` is the target item index.
+    // Static jump resolution. `imm` holds the target program counter until the first taken
+    // jump links it (`a` becomes 1 and `imm` the address of the target block header).
+    /// PUSH+JUMP.
     case jumpStatic
-    /// PUSH+JUMPI to a valid JUMPDEST.
+    /// PUSH+JUMPI.
     case jumpiStatic
-    /// PUSH+JUMPI to an invalid destination: halts when the condition is nonzero.
+    /// PUSH+JUMPI to a destination that cannot be a JUMPDEST: halts when the condition is nonzero.
     case jumpiInvalid
+    /// Falls through into a block that was compiled earlier: `imm` is its header address.
+    case goto
 
     // PUSH+OP with a 64-bit immediate.
     case addImm, subImm, mulImm, divImm, andImm, orImm, xorImm, shlImm, shrImm
-    // PUSH+OP with a constant-pool operand.
+    // PUSH+OP with a 256-bit operand in the next two schedule slots.
     case addBig, subBig, mulBig, divBig, andBig, orBig, xorBig
     /// PUSH20 0xff..ff + AND: address mask.
     case andMask160
 
-    // Compare-and-branch: OP + PUSH + JUMPI to a valid JUMPDEST.
+    // Compare-and-branch: OP + PUSH + JUMPI, linked like the static jumps.
     case iszeroJumpi, eqJumpi, ltJumpi, gtJumpi
 
     case dup2Mstore
@@ -46,40 +49,101 @@ enum Op: UInt8 {
     case mloadImm, mstoreImm
 }
 
-/// One entry of the flat dispatch schedule.
+/// One 16-byte entry of the dispatch schedule.
 struct DispatchItem {
     var op: Op
-    /// Small operand: DUP/SWAP index, LOG topic count, or a block's minimum stack height.
+    /// Small operand: DUP/SWAP index, LOG topic count, a jump's linked flag, or a block's minimum stack height.
     var a: UInt16
     /// A block's static gas.
     var b: UInt32
-    /// Inline immediate, constant-pool index, jump target item index, or a block's maximum stack growth.
+    /// Inline immediate, jump target, or a block's maximum stack growth.
     var imm: UInt64
 }
 
-/// The analyzed form of a contract: a contiguous dispatch schedule with basic-block gas and
-/// stack batching, resolved static jumps and fused superinstructions.
+/// The Tier 1 form of a contract: dispatch items with basic-block gas and stack batching,
+/// resolved static jumps and fused superinstructions.
+///
+/// The schedule is built lazily, one linear run of code at a time, the first time execution
+/// reaches it. Items live in arena chunks that never move, so jumps link by address.
 final class Schedule {
-    let items: UnsafeMutablePointer<DispatchItem>
-    let count: Int
-    let consts: UnsafeMutablePointer<UInt256>
-    /// Item index of the block that starts at each JUMPDEST program counter, -1 elsewhere.
-    let jumpMap: UnsafeMutablePointer<Int32>
+    private var chunks: [UnsafeMutablePointer<DispatchItem>] = []
+    private var chunkUsed = 0
+    private var chunkCapacity = 0
+    // Open-addressing map from the program counter of a block entry to its header item.
+    private var keys: UnsafeMutablePointer<Int32>
+    private var values: UnsafeMutablePointer<UnsafeMutablePointer<DispatchItem>?>
+    private var mask: Int
+    private var used = 0
+    /// Number of dispatch items compiled so far.
+    private(set) var itemCount = 0
 
-    init(items: [DispatchItem], consts: [UInt256], jumpMap: [Int32]) {
-        count = items.count
-        self.items = UnsafeMutablePointer<DispatchItem>.allocate(capacity: items.count)
-        self.items.initialize(from: items, count: items.count)
-        self.consts = UnsafeMutablePointer<UInt256>.allocate(capacity: Swift.max(consts.count, 1))
-        self.consts.initialize(from: consts, count: consts.count)
-        self.jumpMap = UnsafeMutablePointer<Int32>.allocate(capacity: Swift.max(jumpMap.count, 1))
-        self.jumpMap.initialize(from: jumpMap, count: jumpMap.count)
+    init() {
+        mask = 63
+        keys = UnsafeMutablePointer<Int32>.allocate(capacity: 64)
+        keys.initialize(repeating: -1, count: 64)
+        values = UnsafeMutablePointer<UnsafeMutablePointer<DispatchItem>?>.allocate(capacity: 64)
+        values.initialize(repeating: nil, count: 64)
     }
 
     deinit {
-        items.deallocate()
-        consts.deallocate()
-        jumpMap.deallocate()
+        for chunk in chunks { chunk.deallocate() }
+        keys.deallocate()
+        values.deallocate()
+    }
+
+    @inline(__always)
+    private func slot(_ pc: Int) -> Int {
+        Int(truncatingIfNeeded: (UInt64(truncatingIfNeeded: pc) &* 0x9E37_79B9_7F4A_7C15) >> 40) & mask
+    }
+
+    /// The header item of the block compiled for `pc`, or nil.
+    @inline(__always)
+    func lookup(_ pc: Int) -> UnsafeMutablePointer<DispatchItem>? {
+        var i = slot(pc)
+        while true {
+            let key = keys[i]
+            if key == Int32(truncatingIfNeeded: pc) { return values[i] }
+            if key < 0 { return nil }
+            i = (i &+ 1) & mask
+        }
+    }
+
+    func insert(_ pc: Int, _ entry: UnsafeMutablePointer<DispatchItem>) {
+        if (used + 1) * 2 > mask + 1 { grow() }
+        var i = slot(pc)
+        while keys[i] >= 0 && keys[i] != Int32(pc) { i = (i &+ 1) & mask }
+        if keys[i] < 0 { used += 1 }
+        keys[i] = Int32(pc)
+        values[i] = entry
+    }
+
+    private func grow() {
+        let oldKeys = keys
+        let oldValues = values
+        let oldCapacity = mask + 1
+        let capacity = oldCapacity * 2
+        mask = capacity - 1
+        keys = UnsafeMutablePointer<Int32>.allocate(capacity: capacity)
+        keys.initialize(repeating: -1, count: capacity)
+        values = UnsafeMutablePointer<UnsafeMutablePointer<DispatchItem>?>.allocate(capacity: capacity)
+        values.initialize(repeating: nil, count: capacity)
+        used = 0
+        for i in 0..<oldCapacity where oldKeys[i] >= 0 { insert(Int(oldKeys[i]), oldValues[i]!) }
+        oldKeys.deallocate()
+        oldValues.deallocate()
+    }
+
+    /// Room for `count` contiguous items at a stable address.
+    func allocate(_ count: Int) -> UnsafeMutablePointer<DispatchItem> {
+        if chunkUsed + count > chunkCapacity {
+            chunkCapacity = Swift.max(count, 1024)
+            chunkUsed = 0
+            chunks.append(UnsafeMutablePointer<DispatchItem>.allocate(capacity: chunkCapacity))
+        }
+        let at = chunks[chunks.count - 1] + chunkUsed
+        chunkUsed += count
+        itemCount += count
+        return at
     }
 }
 
@@ -169,40 +233,61 @@ extension EVM {
         }
     }
 
-    /// Single-pass analyzer: turns bytecode into a dispatch schedule.
+    /// Single-pass compiler for one linear run of code starting at `start` (offset 0 or a
+    /// validated JUMPDEST). Returns the header item of the run's first block.
     ///
-    /// A basic block starts at offset 0, at every JUMPDEST, after JUMPI, and after every opcode
+    /// A basic block starts at `start`, at every JUMPDEST, after JUMPI, and after every opcode
     /// that observes the gas counter (GAS, SSTORE, the CALL and CREATE families), so the counter
-    /// is exact wherever it is read. Code after a terminator is dropped until the next JUMPDEST.
-    func analyze(_ code: Code) -> Schedule {
+    /// is exact wherever it is read. The run ends at the first terminator (JUMP, STOP, RETURN,
+    /// REVERT, SELFDESTRUCT, an undefined opcode), at a JUMPDEST that is already compiled, or at
+    /// the end of the code.
+    @inline(never)
+    func compile(_ code: Code, _ schedule: Schedule, from start: Int) -> UnsafeMutablePointer<DispatchItem> {
         let bytes = code.ptr
         let count = code.count
-        var items = [DispatchItem]()
-        items.reserveCapacity(count + 2)
-        var consts = [UInt256]()
-        var jumpMap = [Int32](repeating: -1, count: count)
-        var fixups = [(item: Int, pc: Int)]()
+        var n = 0
+        scratchMarks.removeAll(keepingCapacity: true)
 
         // Block under construction: -1 when none is open.
         var blockItem = -1
-        // True after a terminator: nothing is reachable until the next JUMPDEST.
-        var dead = false
         var blockGas: UInt64 = 0
         var delta = 0
         var need = 0
         var grow = 0
 
+        func reserve(_ extra: Int) {
+            if n + extra > scratchCapacity {
+                let capacity = Swift.max(scratchCapacity * 2, 256)
+                let fresh = UnsafeMutablePointer<DispatchItem>.allocate(capacity: capacity)
+                if let old = scratch {
+                    fresh.update(from: old, count: n)
+                    old.deallocate()
+                }
+                scratch = fresh
+                scratchCapacity = capacity
+            }
+        }
+        func emit(_ op: Op, a: Int = 0, imm: UInt64 = 0) {
+            reserve(1)
+            scratch![n] = DispatchItem(op: op, a: UInt16(truncatingIfNeeded: a), b: 0, imm: imm)
+            n += 1
+        }
+        func emitWord(_ value: UInt256) {
+            reserve(2)
+            UnsafeMutableRawPointer(scratch! + n).storeBytes(of: value, as: UInt256.self)
+            n += 2
+        }
         func closeBlock() {
             if blockItem >= 0 {
-                items[blockItem].b = UInt32(blockGas)
-                items[blockItem].a = UInt16(need)
-                items[blockItem].imm = UInt64(grow)
+                scratch![blockItem].b = UInt32(blockGas)
+                scratch![blockItem].a = UInt16(need)
+                scratch![blockItem].imm = UInt64(grow)
                 blockItem = -1
             }
         }
         func openBlock() {
-            blockItem = items.count
-            items.append(DispatchItem(op: .block, a: 0, b: 0, imm: 0))
+            blockItem = n
+            emit(.block)
             blockGas = 0
             delta = 0
             need = 0
@@ -216,36 +301,36 @@ extension EVM {
             delta += Int(deltaTable[Int(opcode)])
             grow = Swift.max(grow, delta)
         }
-        func emit(_ op: Op, a: Int = 0, imm: UInt64 = 0) {
-            items.append(DispatchItem(op: op, a: UInt16(a), b: 0, imm: imm))
-        }
         func defined(_ opcode: UInt8) -> Bool { opTable[Int(opcode)].minStack <= 1024 }
-        func pushValue(_ pc: Int, _ n: Int) -> UInt256 {
-            UInt256(bigEndian: UnsafeRawPointer(bytes + pc + 1)).shiftedRight((32 - n) << 3)
+        func pushValue(_ pc: Int, _ length: Int) -> UInt256 {
+            UInt256(bigEndian: UnsafeRawPointer(bytes + pc + 1)).shiftedRight((32 - length) << 3)
         }
-        func validTarget(_ value: UInt256) -> Bool {
-            value.fitsUInt64 && value.w0 < UInt64(count) && code.isJumpdest(Int(value.w0))
-        }
-        func constant(_ value: UInt256) -> UInt64 {
-            consts.append(value)
-            return UInt64(consts.count - 1)
+        /// Cheap necessary condition for a jump target; the exact check runs when the jump links.
+        func plausibleTarget(_ value: UInt256) -> Bool {
+            value.fitsUInt64 && value.w0 < UInt64(count) && bytes[Int(value.w0)] == 0x5B
         }
 
-        var pc = 0
-        while pc < count {
+        var pc = start
+        openBlock()
+        scratchMarks.append((Int32(start), 0))
+        if pc < count && bytes[pc] == 0x5B {
+            account(0x5B)
+            pc += 1
+        }
+        var done = false
+        while pc < count && !done {
             let opcode = bytes[pc]
             if opcode == 0x5B {
                 closeBlock()
-                dead = false
+                if let existing = schedule.lookup(pc) {
+                    emit(.goto, imm: UInt64(UInt(bitPattern: existing)))
+                    done = true
+                    break
+                }
                 openBlock()
-                jumpMap[pc] = Int32(blockItem)
+                scratchMarks.append((Int32(pc), Int32(blockItem)))
                 account(0x5B)
                 pc += 1
-                continue
-            }
-            let pushLen = opcode >= 0x60 && opcode <= 0x7F ? Int(opcode) - 0x5F : 0
-            if dead {
-                pc += 1 + pushLen
                 continue
             }
             // Keep a block's static gas within the 32-bit field of its header.
@@ -254,10 +339,10 @@ extension EVM {
                 if blockItem < 0 { openBlock() }
                 emit(.invalid)
                 closeBlock()
-                dead = true
-                pc += 1
-                continue
+                done = true
+                break
             }
+            let pushLen = opcode >= 0x60 && opcode <= 0x7F ? Int(opcode) - 0x5F : 0
 
             // PUSH0..PUSH32 and PC: constant pushes, fused with the consumer when possible.
             if opcode == 0x5F || pushLen > 0 || opcode == 0x58 {
@@ -265,26 +350,23 @@ extension EVM {
                 let next = pc + 1 + pushLen
                 let follower = bytes[next]
                 let small = value.fitsUInt64
-                if follower == 0x56 && defined(follower) {
+                if follower == 0x56 {
                     account(opcode)
                     account(follower)
-                    if validTarget(value) {
-                        fixups.append((items.count, Int(value.w0)))
-                        emit(.jumpStatic)
+                    if plausibleTarget(value) {
+                        emit(.jumpStatic, imm: value.w0)
                     } else {
                         emit(.invalid)
                     }
                     closeBlock()
-                    dead = true
-                    pc = next + 1
-                    continue
+                    done = true
+                    break
                 }
                 if follower == 0x57 {
                     account(opcode)
                     account(follower)
-                    if validTarget(value) {
-                        fixups.append((items.count, Int(value.w0)))
-                        emit(.jumpiStatic)
+                    if plausibleTarget(value) {
+                        emit(.jumpiStatic, imm: value.w0)
                     } else {
                         emit(.jumpiInvalid)
                     }
@@ -319,7 +401,12 @@ extension EVM {
                     account(follower)
                     let wide = fused == .addBig || fused == .subBig || fused == .mulBig || fused == .divBig
                         || fused == .andBig || fused == .orBig || fused == .xorBig
-                    emit(fused, imm: wide ? constant(value) : value.w0)
+                    if wide {
+                        emit(fused)
+                        emitWord(value)
+                    } else {
+                        emit(fused, imm: value.w0)
+                    }
                     pc = next + 1
                     continue
                 }
@@ -327,26 +414,26 @@ extension EVM {
                 if small {
                     emit(.pushSmall, imm: value.w0)
                 } else {
-                    emit(.pushBig, imm: constant(value))
+                    emit(.pushBig)
+                    emitWord(value)
                 }
                 pc = next
                 continue
             }
 
-            // ISZERO/EQ/LT/GT + PUSH + JUMPI to a valid destination.
+            // ISZERO/EQ/LT/GT + PUSH + JUMPI.
             if opcode == 0x15 || opcode == 0x14 || opcode == 0x10 || opcode == 0x11 {
                 let p = bytes[pc + 1]
                 if p >= 0x60 && p <= 0x7F {
-                    let n = Int(p) - 0x5F
-                    let target = pushValue(pc + 1, n)
-                    if bytes[pc + 2 + n] == 0x57 && validTarget(target) {
+                    let length = Int(p) - 0x5F
+                    let target = pushValue(pc + 1, length)
+                    if bytes[pc + 2 + length] == 0x57 && plausibleTarget(target) {
                         account(opcode)
                         account(p)
                         account(0x57)
-                        fixups.append((items.count, Int(target.w0)))
-                        emit(opcode == 0x15 ? .iszeroJumpi : opcode == 0x14 ? .eqJumpi : opcode == 0x10 ? .ltJumpi : .gtJumpi)
+                        emit(opcode == 0x15 ? .iszeroJumpi : opcode == 0x14 ? .eqJumpi : opcode == 0x10 ? .ltJumpi : .gtJumpi, imm: target.w0)
                         closeBlock()
-                        pc += 3 + n
+                        pc += 3 + length
                         continue
                     }
                 }
@@ -354,9 +441,9 @@ extension EVM {
 
             // DUPn + OP.
             if opcode >= 0x80 && opcode <= 0x8F {
-                let n = Int(opcode) - 0x7F
+                let index = Int(opcode) - 0x7F
                 let follower = bytes[pc + 1]
-                if n == 2 && follower == 0x52 {
+                if index == 2 && follower == 0x52 {
                     account(opcode)
                     account(follower)
                     emit(.dup2Mstore)
@@ -377,20 +464,20 @@ extension EVM {
                 if let fused {
                     account(opcode)
                     account(follower)
-                    emit(fused, a: n)
+                    emit(fused, a: index)
                     pc += 2
                     continue
                 }
                 account(opcode)
-                emit(.dup, a: n)
+                emit(.dup, a: index)
                 pc += 1
                 continue
             }
 
             // SWAPn, with SWAP1 + OP fusion.
             if opcode >= 0x90 && opcode <= 0x9F {
-                let n = Int(opcode) - 0x8F
-                if n == 1 {
+                let index = Int(opcode) - 0x8F
+                if index == 1 {
                     var fused: Op?
                     switch bytes[pc + 1] {
                     case 0x01: fused = .add
@@ -415,7 +502,7 @@ extension EVM {
                     }
                 }
                 account(opcode)
-                emit(.swap, a: n)
+                emit(.swap, a: index)
                 pc += 1
                 continue
             }
@@ -442,53 +529,88 @@ extension EVM {
             }
 
             account(opcode)
-            let op = EVM.plainOp(opcode)
-            emit(op)
+            emit(EVM.plainOp(opcode))
             pc += 1
             switch opcode {
             case 0x00, 0x56, 0xF3, 0xFD, 0xFF:
                 closeBlock()
-                dead = true
+                done = true
             case 0x57, 0x5A, 0x55, 0xF0, 0xF1, 0xF2, 0xF4, 0xF5, 0xFA:
                 closeBlock()
             default:
                 break
             }
         }
-        // Running off the end of the code is a STOP.
-        if !dead {
+        if !done {
+            // Running off the end of the code is a STOP.
             if blockItem < 0 { openBlock() }
             emit(.stop)
             closeBlock()
         }
 
-        for fixup in fixups { items[fixup.item].imm = UInt64(jumpMap[fixup.pc]) }
-        return Schedule(items: items, consts: consts, jumpMap: jumpMap)
+        let base = schedule.allocate(n)
+        base.update(from: scratch!, count: n)
+        for mark in scratchMarks { schedule.insert(Int(mark.0), base + Int(mark.1)) }
+        return base
+    }
+
+    /// The block header for jump target `pc`, compiling its run on first use; nil when `pc`
+    /// is not a valid JUMPDEST.
+    @inline(never)
+    func blockEntry(_ f: UnsafeMutablePointer<Frame>, _ pc: Int) -> UnsafeMutablePointer<DispatchItem>? {
+        let code = f.pointee.code!.takeUnretainedValue()
+        let schedule = f.pointee.schedule!.takeUnretainedValue()
+        if pc >= code.count || code.ptr[pc] != 0x5B { return nil }
+        if let entry = schedule.lookup(pc) { return entry }
+        if !code.validateJumpdest(pc) { return nil }
+        return compile(code, schedule, from: pc)
+    }
+
+    /// Links a static jump on its first taken execution. Returns the address bits of the
+    /// target block header, or 0 when the destination is not a valid JUMPDEST.
+    @inline(never)
+    func linkJump(_ f: UnsafeMutablePointer<Frame>, _ ip: UnsafeMutablePointer<DispatchItem>) -> UInt64 {
+        guard let entry = blockEntry(f, Int(ip.pointee.imm)) else { return 0 }
+        let bits = UInt64(UInt(bitPattern: entry))
+        ip.pointee.imm = bits
+        ip.pointee.a = 1
+        return bits
     }
 
     /// Picks the tier for a frame that is about to start and attaches the schedule for Tier 1.
     @inline(__always)
     func selectTier(_ f: UnsafeMutablePointer<Frame>) {
-        if tierPolicy == .baseline || f.pointee.isCreate { return }
-        attachSchedule(f)
+        if tierPolicy == .baseline { return }
+        selectTierSlow(f)
     }
 
     @inline(never)
-    private func attachSchedule(_ f: UnsafeMutablePointer<Frame>) {
+    private func selectTierSlow(_ f: UnsafeMutablePointer<Frame>) {
         let code = f.pointee.code!.takeUnretainedValue()
-        var schedule = code.schedule
-        if schedule == nil {
+        if code.schedule == nil && tierPolicy == .adaptive {
             code.runs &+= 1
-            if tierPolicy == .adaptive && code.runs <= hotThreshold { return }
-            schedule = analyze(code)
+            if code.runs <= hotThreshold { return }
+        }
+        attachSchedule(f, code, at: 0)
+    }
+
+    /// Switches a frame to Tier 1, entering at offset 0 or at a validated JUMPDEST.
+    func attachSchedule(_ f: UnsafeMutablePointer<Frame>, _ code: Code, at pc: Int) {
+        let schedule: Schedule
+        if let existing = code.schedule {
+            schedule = existing
+        } else {
+            schedule = Schedule()
             code.schedule = schedule
         }
-        let s = schedule!
-        f.pointee.schedule = Unmanaged.passRetained(s)
-        f.pointee.items = s.items
-        f.pointee.consts = s.consts
-        f.pointee.jumpMap = s.jumpMap
-        f.pointee.ip = 0
+        f.pointee.schedule = Unmanaged.passRetained(schedule)
+        f.pointee.ip = schedule.lookup(pc) ?? compile(code, schedule, from: pc)
+    }
+
+    /// On-stack replacement: a Tier 0 frame that proved hot continues on Tier 1 at `f.pc`,
+    /// a JUMPDEST it has just validated.
+    func promote(_ f: UnsafeMutablePointer<Frame>) {
+        attachSchedule(f, f.pointee.code!.takeUnretainedValue(), at: f.pointee.pc)
     }
 
     @inline(__always)
@@ -501,20 +623,21 @@ extension EVM {
     /// basic block; the instruction pointer, stack pointer and gas counter live in locals.
     @inline(never)
     func runTier1(_ f: UnsafeMutablePointer<Frame>) -> Exit {
-        let items = f.pointee.items!
-        let consts = f.pointee.consts!
         let base = f.pointee.stackBase!
-        var ip = items + f.pointee.ip
+        var ip = f.pointee.ip!
         var sp = f.pointee.sp
         var gas = f.pointee.gas
 
         while true {
+            // Straight-line dispatch. Every taken jump sets `ip` to the target block header and
+            // breaks out to the shared block entry below, which saves one dispatch per jump.
+            inner: while true {
             let item = ip.pointee
             switch item.op {
             case .block:
                 gas &-= Int64(item.b)
                 let height = sp - base
-                if gas < 0 || height < Int(item.a) || height &+ Int(item.imm) > Gas.stackLimit { return halt1(f) }
+                if gas < 0 || height < Int(item.a) || height &+ Int(truncatingIfNeeded: item.imm) > Gas.stackLimit { return halt1(f) }
             case .stop:
                 f.pointee.gas = gas
                 return .stop
@@ -718,20 +841,22 @@ extension EVM {
                 let target = sp[-1]
                 sp -= 1
                 if !target.fitsUInt64 || target.w0 >= UInt64(f.pointee.codeLen) { return halt1(f) }
-                let index = f.pointee.jumpMap![Int(target.w0)]
-                if index < 0 { return halt1(f) }
-                ip = items + Int(index)
-                continue
+                let pc = Int(target.w0)
+                if f.pointee.codePtr[pc] != 0x5B { return halt1(f) }
+                guard let entry = f.pointee.schedule!._withUnsafeGuaranteedRef({ $0.lookup(pc) }) ?? blockEntry(f, pc) else { return halt1(f) }
+                ip = entry
+                break inner
             case .jumpi:
                 let target = sp[-1]
                 let condition = sp[-2]
                 sp -= 2
                 if !condition.isZero {
                     if !target.fitsUInt64 || target.w0 >= UInt64(f.pointee.codeLen) { return halt1(f) }
-                    let index = f.pointee.jumpMap![Int(target.w0)]
-                    if index < 0 { return halt1(f) }
-                    ip = items + Int(index)
-                    continue
+                    let pc = Int(target.w0)
+                    if f.pointee.codePtr[pc] != 0x5B { return halt1(f) }
+                    guard let entry = f.pointee.schedule!._withUnsafeGuaranteedRef({ $0.lookup(pc) }) ?? blockEntry(f, pc) else { return halt1(f) }
+                    ip = entry
+                    break inner
                 }
             case .msize:
                 sp.pointee = UInt256(UInt64(f.pointee.memSize))
@@ -756,8 +881,9 @@ extension EVM {
                 sp.pointee = UInt256(item.imm)
                 sp += 1
             case .pushBig:
-                sp.pointee = consts[Int(item.imm)]
+                sp.pointee = UnsafeRawPointer(ip + 1).load(as: UInt256.self)
                 sp += 1
+                ip += 2
             case .dup:
                 sp.pointee = sp[-Int(item.a)]
                 sp += 1
@@ -773,7 +899,7 @@ extension EVM {
                 sp -= 2 + topics
 
             case .create, .create2:
-                f.pointee.ip = (ip - items) + 1
+                f.pointee.ip = ip + 1
                 let status = opCreate(f, sp, gas, item.op == .create2)
                 if status == 1 { return halt1(f) }
                 sp -= item.op == .create2 ? 3 : 2
@@ -783,7 +909,7 @@ extension EVM {
                     return .call
                 }
             case .call, .callcode:
-                f.pointee.ip = (ip - items) + 1
+                f.pointee.ip = ip + 1
                 let status = opCall(f, sp, gas, item.op == .call ? 0xF1 : 0xF2)
                 if status == 1 { return halt1(f) }
                 sp -= 6
@@ -793,7 +919,7 @@ extension EVM {
                     return .call
                 }
             case .delegatecall, .staticcall:
-                f.pointee.ip = (ip - items) + 1
+                f.pointee.ip = ip + 1
                 let status = opCall(f, sp, gas, item.op == .delegatecall ? 0xF4 : 0xFA)
                 if status == 1 { return halt1(f) }
                 sp -= 5
@@ -818,17 +944,30 @@ extension EVM {
                 return .stop
 
             case .jumpStatic:
-                ip = items + Int(item.imm)
-                continue
+                var target = item.imm
+                if item.a == 0 {
+                    target = linkJump(f, ip)
+                    if target == 0 { return halt1(f) }
+                }
+                ip = UnsafeMutablePointer<DispatchItem>(bitPattern: UInt(truncatingIfNeeded: target)).unsafelyUnwrapped
+                break inner
             case .jumpiStatic:
                 sp -= 1
                 if !sp.pointee.isZero {
-                    ip = items + Int(item.imm)
-                    continue
+                    var target = item.imm
+                    if item.a == 0 {
+                        target = linkJump(f, ip)
+                        if target == 0 { return halt1(f) }
+                    }
+                    ip = UnsafeMutablePointer<DispatchItem>(bitPattern: UInt(truncatingIfNeeded: target)).unsafelyUnwrapped
+                    break inner
                 }
             case .jumpiInvalid:
                 sp -= 1
                 if !sp.pointee.isZero { return halt1(f) }
+            case .goto:
+                ip = UnsafeMutablePointer<DispatchItem>(bitPattern: UInt(truncatingIfNeeded: item.imm)).unsafelyUnwrapped
+                break inner
 
             case .addImm:
                 sp[-1] = sp[-1] &+ UInt256(item.imm)
@@ -849,19 +988,26 @@ extension EVM {
             case .shrImm:
                 sp[-1] = sp[-1].shiftedRight(Int(item.imm))
             case .addBig:
-                sp[-1] = sp[-1] &+ consts[Int(item.imm)]
+                sp[-1] = sp[-1] &+ UnsafeRawPointer(ip + 1).load(as: UInt256.self)
+                ip += 2
             case .subBig:
-                sp[-1] = consts[Int(item.imm)] &- sp[-1]
+                sp[-1] = UnsafeRawPointer(ip + 1).load(as: UInt256.self) &- sp[-1]
+                ip += 2
             case .mulBig:
-                sp[-1] = consts[Int(item.imm)] &* sp[-1]
+                sp[-1] = UnsafeRawPointer(ip + 1).load(as: UInt256.self) &* sp[-1]
+                ip += 2
             case .divBig:
-                sp[-1] = consts[Int(item.imm)] / sp[-1]
+                sp[-1] = UnsafeRawPointer(ip + 1).load(as: UInt256.self) / sp[-1]
+                ip += 2
             case .andBig:
-                sp[-1] = sp[-1] & consts[Int(item.imm)]
+                sp[-1] = sp[-1] & UnsafeRawPointer(ip + 1).load(as: UInt256.self)
+                ip += 2
             case .orBig:
-                sp[-1] = sp[-1] | consts[Int(item.imm)]
+                sp[-1] = sp[-1] | UnsafeRawPointer(ip + 1).load(as: UInt256.self)
+                ip += 2
             case .xorBig:
-                sp[-1] = sp[-1] ^ consts[Int(item.imm)]
+                sp[-1] = sp[-1] ^ UnsafeRawPointer(ip + 1).load(as: UInt256.self)
+                ip += 2
             case .andMask160:
                 sp[-1].w2 &= 0xFFFF_FFFF
                 sp[-1].w3 = 0
@@ -869,26 +1015,46 @@ extension EVM {
             case .iszeroJumpi:
                 sp -= 1
                 if sp.pointee.isZero {
-                    ip = items + Int(item.imm)
-                    continue
+                    var target = item.imm
+                    if item.a == 0 {
+                        target = linkJump(f, ip)
+                        if target == 0 { return halt1(f) }
+                    }
+                    ip = UnsafeMutablePointer<DispatchItem>(bitPattern: UInt(truncatingIfNeeded: target)).unsafelyUnwrapped
+                    break inner
                 }
             case .eqJumpi:
                 sp -= 2
                 if sp[1] == sp[0] {
-                    ip = items + Int(item.imm)
-                    continue
+                    var target = item.imm
+                    if item.a == 0 {
+                        target = linkJump(f, ip)
+                        if target == 0 { return halt1(f) }
+                    }
+                    ip = UnsafeMutablePointer<DispatchItem>(bitPattern: UInt(truncatingIfNeeded: target)).unsafelyUnwrapped
+                    break inner
                 }
             case .ltJumpi:
                 sp -= 2
                 if sp[1] < sp[0] {
-                    ip = items + Int(item.imm)
-                    continue
+                    var target = item.imm
+                    if item.a == 0 {
+                        target = linkJump(f, ip)
+                        if target == 0 { return halt1(f) }
+                    }
+                    ip = UnsafeMutablePointer<DispatchItem>(bitPattern: UInt(truncatingIfNeeded: target)).unsafelyUnwrapped
+                    break inner
                 }
             case .gtJumpi:
                 sp -= 2
                 if sp[0] < sp[1] {
-                    ip = items + Int(item.imm)
-                    continue
+                    var target = item.imm
+                    if item.a == 0 {
+                        target = linkJump(f, ip)
+                        if target == 0 { return halt1(f) }
+                    }
+                    ip = UnsafeMutablePointer<DispatchItem>(bitPattern: UInt(truncatingIfNeeded: target)).unsafelyUnwrapped
+                    break inner
                 }
 
             case .dup2Mstore:
@@ -940,6 +1106,13 @@ extension EVM {
                 sp[-1].storeBigEndian(UnsafeMutableRawPointer(f.pointee.mem! + Int(item.imm)))
                 sp -= 1
             }
+            ip += 1
+            }
+            // Block entry after a taken jump: charge the block and check its stack bounds.
+            let header = ip.pointee
+            gas &-= Int64(header.b)
+            let height = sp - base
+            if gas < 0 || height < Int(header.a) || height &+ Int(truncatingIfNeeded: header.imm) > Gas.stackLimit { return halt1(f) }
             ip += 1
         }
     }

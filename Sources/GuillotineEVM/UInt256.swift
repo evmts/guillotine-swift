@@ -576,6 +576,15 @@ public struct UInt256: Equatable, Hashable, Sendable {
     func divremSlow(_ d: UInt256) -> (UInt256, UInt256) {
         if d.isZero { return (.zero, .zero) }
         if self < d { return (.zero, self) }
+        if d.fitsUInt64 {
+            // Short division by one limb.
+            let v = d.w0
+            let (q3, r3) = v.dividingFullWidth((0, w3))
+            let (q2, r2) = v.dividingFullWidth((r3, w2))
+            let (q1, r1) = v.dividingFullWidth((r2, w1))
+            let (q0, r0) = v.dividingFullWidth((r1, w0))
+            return (UInt256(q0, q1, q2, q3), UInt256(r0))
+        }
         var n = self
         return withUnsafePointer(to: &n) {
             $0.withMemoryRebound(to: UInt64.self, capacity: 4) { UInt256.divremWide($0, 4, d) }

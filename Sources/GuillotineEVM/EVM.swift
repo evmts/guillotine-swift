@@ -12,6 +12,8 @@ enum Exit: UInt8 {
     case error
     /// Suspended on a CALL or CREATE: the child frame at `depth + 1` is ready to run.
     case call
+    /// A Tier 0 frame proved hot at a backward jump: continue it on Tier 1 at `pc`.
+    case promote
 }
 
 /// One call frame. Plain data only: the interpreter loop reads and writes it through a raw
@@ -58,12 +60,9 @@ struct Frame {
     var parentOutSize: Int
     /// JUMPDEST bitmap of the code, nil until the first jump builds it (Tier 0).
     var jumpdests: UnsafeMutablePointer<UInt64>?
-    /// Tier 1 only: the schedule being run (retained), its tables, and the resume position.
+    /// Tier 1 only: the schedule being run (retained) and the item to resume at.
     var schedule: Unmanaged<Schedule>?
-    var items: UnsafeMutablePointer<DispatchItem>?
-    var consts: UnsafeMutablePointer<UInt256>?
-    var jumpMap: UnsafeMutablePointer<Int32>?
-    var ip: Int
+    var ip: UnsafeMutablePointer<DispatchItem>?
 
     static func empty() -> Frame {
         let nowhere = UnsafeMutablePointer<UInt256>(bitPattern: 16)!
@@ -74,7 +73,7 @@ struct Frame {
             retBuf: nil, retCap: 0, address: .zero, addressIndex: 0, caller: .zero, value: .zero,
             isStatic: false, isCreate: false, depth: 0, outOffset: 0, outSize: 0,
             snapshot: Snapshot(journal: 0, logs: 0, logData: 0, refund: 0),
-            parentOutOffset: 0, parentOutSize: 0, jumpdests: nil, schedule: nil, items: nil, consts: nil, jumpMap: nil, ip: 0)
+            parentOutOffset: 0, parentOutSize: 0, jumpdests: nil, schedule: nil, ip: nil)
     }
 }
 
@@ -96,9 +95,9 @@ public struct BlockContext: Sendable {
 public enum TierPolicy: Sendable {
     /// Tier 0 only: raw bytecode, per-opcode gas and stack checks.
     case baseline
-    /// Tier 1 for every contract (init code always runs on Tier 0).
+    /// Tier 1 for all code.
     case fused
-    /// Tier 0 for the first runs of a contract, Tier 1 once it is hot.
+    /// Tier 0 first; Tier 1 once the code is hot (entered often, or looping).
     case adaptive
 }
 
@@ -136,6 +135,13 @@ public final class EVM {
     let maxPrecompile: UInt64
     let hasP256: Bool
     let expByteGas: Int64
+
+    /// Compiler scratch space, reused by every Tier 1 compilation.
+    var scratch: UnsafeMutablePointer<DispatchItem>?
+    var scratchCapacity = 0
+    var scratchMarks: ContiguousArray<(Int32, Int32)> = []
+    /// Backward jumps a Tier 0 frame takes before `adaptive` moves it to Tier 1 mid-run.
+    public var osrBackJumps = 8
 
     /// Output of the last transaction (valid until the next one).
     var outputBuf: UnsafeMutablePointer<UInt8>?
@@ -181,6 +187,7 @@ public final class EVM {
         }
         frames.deallocate()
         outputBuf?.deallocate()
+        scratch?.deallocate()
     }
 
     /// The precompile number at `address` under this fork, or 0.
@@ -272,7 +279,7 @@ public final class EVM {
         f.pointee.outSize = 0
         f.pointee.jumpdests = code.jumpdests
         f.pointee.schedule = nil
-        f.pointee.ip = 0
+        f.pointee.ip = nil
         return f
     }
 
@@ -302,6 +309,10 @@ public final class EVM {
             if exit == .call {
                 depth += 1
                 selectTier(frames + depth)
+                continue
+            }
+            if exit == .promote {
+                promote(f)
                 continue
             }
             if depth == start { return exit }

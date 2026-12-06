@@ -1,7 +1,8 @@
 /// Tier 0: the cold baseline interpreter.
 ///
 /// Runs raw bytecode with no upfront analysis. Every opcode pays its static gas and has its
-/// stack bounds checked from one table lookup; the JUMPDEST bitmap is built on the first jump.
+/// stack bounds checked from one table lookup; jump destinations are validated locally and
+/// cached lazily, so a cold contract is never scanned in full.
 /// The program counter, stack pointer and gas counter live in locals for the whole loop.
 extension EVM {
     @inline(__always)
@@ -10,11 +11,13 @@ extension EVM {
         return .error
     }
 
+    /// Validates a jump destination the frame's bitmap does not know yet.
     @inline(never)
-    private func jumpdestMap(_ f: UnsafeMutablePointer<Frame>) -> UnsafeMutablePointer<UInt64> {
-        let map = f.pointee.code!._withUnsafeGuaranteedRef { $0.jumpdests ?? $0.buildJumpdests() }
-        f.pointee.jumpdests = map
-        return map
+    private func validateJump(_ f: UnsafeMutablePointer<Frame>, _ dest: Int) -> Bool {
+        let code = f.pointee.code!.takeUnretainedValue()
+        let valid = code.validateJumpdest(dest)
+        f.pointee.jumpdests = code.jumpdests
+        return valid
     }
 
     @inline(never)
@@ -26,6 +29,9 @@ extension EVM {
         var pc = f.pointee.pc
         var sp = f.pointee.sp
         var gas = f.pointee.gas
+        // Backward jumps taken in this activation; past the limit the frame moves to Tier 1.
+        var backJumps = 0
+        let promoteAfter = tierPolicy == .adaptive ? osrBackJumps : Int.max
 
         while true {
             let op = code[pc]
@@ -237,8 +243,19 @@ extension EVM {
                 if !target.fitsUInt64 || target.w0 >= codeLen { return halt(f) }
                 let dest = Int(target.w0)
                 if code[dest] != 0x5B { return halt(f) }
-                let map = f.pointee.jumpdests ?? jumpdestMap(f)
-                if (map[dest >> 6] >> UInt64(dest & 63)) & 1 == 0 { return halt(f) }
+                if let map = f.pointee.jumpdests, (map[dest >> 6] >> UInt64(dest & 63)) & 1 == 1 {
+                } else if !validateJump(f, dest) {
+                    return halt(f)
+                }
+                if dest <= pc {
+                    backJumps &+= 1
+                    if backJumps > promoteAfter {
+                        f.pointee.pc = dest
+                        f.pointee.sp = sp
+                        f.pointee.gas = gas
+                        return .promote
+                    }
+                }
                 pc = dest
                 continue
             case 0x57:
@@ -249,8 +266,19 @@ extension EVM {
                     if !target.fitsUInt64 || target.w0 >= codeLen { return halt(f) }
                     let dest = Int(target.w0)
                     if code[dest] != 0x5B { return halt(f) }
-                    let map = f.pointee.jumpdests ?? jumpdestMap(f)
-                    if (map[dest >> 6] >> UInt64(dest & 63)) & 1 == 0 { return halt(f) }
+                    if let map = f.pointee.jumpdests, (map[dest >> 6] >> UInt64(dest & 63)) & 1 == 1 {
+                    } else if !validateJump(f, dest) {
+                        return halt(f)
+                    }
+                    if dest <= pc {
+                        backJumps &+= 1
+                        if backJumps > promoteAfter {
+                            f.pointee.pc = dest
+                            f.pointee.sp = sp
+                            f.pointee.gas = gas
+                            return .promote
+                        }
+                    }
                     pc = dest
                     continue
                 }

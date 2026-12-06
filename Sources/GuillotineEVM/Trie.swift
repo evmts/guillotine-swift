@@ -71,23 +71,25 @@ extension State {
     /// The state root: the secure Merkle Patricia Trie over every existing account.
     public func stateRoot() -> UInt256 {
         var storage: [Int32: [(key: UInt256, value: [UInt8])]] = [:]
-        for (key, slot) in slots where !slot.current.isZero {
-            let account = accounts[Int(key.account)]
-            if !account.exists || account.incarnation != key.incarnation { continue }
-            storage[key.account, default: []].append((keccak256(key.key.bigEndianBytes), RLP.scalar(slot.current)))
+        for position in 0...slots.mask {
+            let slot = slots.entries[position]
+            if slot.account < 0 || slot.current.isZero { continue }
+            let account = accounts + Int(slot.account)
+            if !account.pointee.exists || account.pointee.incarnation != slot.incarnation { continue }
+            storage[slot.account, default: []].append((keccak256(slot.key.bigEndianBytes), RLP.scalar(slot.current)))
         }
         var entries: [(key: UInt256, value: [UInt8])] = []
-        entries.reserveCapacity(accounts.count)
-        for (i, account) in accounts.enumerated() where account.exists {
+        entries.reserveCapacity(accountCount)
+        for i in 0..<accountCount where accounts[i].exists {
             let storageRoot = storage[Int32(i)].map { Trie.root($0) } ?? emptyTrieRoot
-            let codeHash = account.code?.hash ?? emptyCodeHash
+            let codeHash = accounts[i].code?.hash ?? emptyCodeHash
             let body = RLP.list([
-                RLP.scalar(UInt256(account.nonce)),
-                RLP.scalar(account.balance),
+                RLP.scalar(UInt256(accounts[i].nonce)),
+                RLP.scalar(accounts[i].balance),
                 RLP.bytes(storageRoot.bigEndianBytes),
                 RLP.bytes(codeHash.bigEndianBytes),
             ])
-            entries.append((keccak256(account.address.bytes), body))
+            entries.append((keccak256(accounts[i].address.bytes), body))
         }
         return Trie.root(entries)
     }

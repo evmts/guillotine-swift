@@ -1,8 +1,17 @@
 // swift-tools-version:6.0
 import PackageDescription
 
+// x86-64-v3 (AVX2, BMI2, ADX-class cores) gives the 256-bit arithmetic MULX and friends.
+#if arch(x86_64)
+let cpuFlags = ["-march=x86-64-v3"]
+let swiftCpuFlags = ["-Xcc", "-march=x86-64-v3"]
+#else
+let cpuFlags: [String] = []
+let swiftCpuFlags: [String] = []
+#endif
+
 let swiftFlags: [SwiftSetting] = [
-    .unsafeFlags(["-cross-module-optimization", "-enforce-exclusivity=unchecked"], .when(configuration: .release)),
+    .unsafeFlags(["-cross-module-optimization", "-enforce-exclusivity=unchecked"] + swiftCpuFlags, .when(configuration: .release)),
 ]
 
 let package = Package(
@@ -16,8 +25,8 @@ let package = Package(
         .target(
             name: "CEvmDeps",
             path: "Sources/CEvmDeps",
-            cSettings: [.unsafeFlags(["-I/opt/evm-deps/include", "-O3"])],
-            cxxSettings: [.unsafeFlags(["-I/opt/evm-deps/include", "-O3"])],
+            cSettings: [.unsafeFlags(["-I/opt/evm-deps/include", "-O3"] + cpuFlags)],
+            cxxSettings: [.unsafeFlags(["-I/opt/evm-deps/include", "-O3"] + cpuFlags)],
             linkerSettings: [
                 .unsafeFlags(["-L/opt/evm-deps/lib"]),
                 .linkedLibrary("ckzg"), .linkedLibrary("blst"), .linkedLibrary("secp256k1"),
