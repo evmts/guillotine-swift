@@ -1,0 +1,365 @@
+import XCTest
+@testable import GuillotineEVM
+
+let sender = Address(hex: "0x1111111111111111111111111111111111111111")!
+let target = Address(hex: "0xcccccccccccccccccccccccccccccccccccccccc")!
+let other = Address(hex: "0xdddddddddddddddddddddddddddddddddddddddd")!
+
+struct Run {
+    var result: TxResult
+    var output: [UInt8]
+    var evm: EVM
+}
+
+/// Executes `code` at `target` in a fresh state and commits the transaction.
+func execute(
+    _ code: String, fork: Fork = .osaka, tier: TierPolicy = .baseline, input: String = "", gas: UInt64 = 1_000_000,
+    value: UInt256 = .zero, extra: [(Address, String)] = [], storage: [(UInt256, UInt256)] = []
+) -> Run {
+    let state = State()
+    state.setAccount(sender, balance: UInt256(0, 0, 1, 0), nonce: 0, code: [])
+    state.setAccount(target, balance: UInt256(1000), nonce: 1, code: hexToBytes(code)!)
+    for (key, slot) in storage { state.setStorage(target, key, slot) }
+    for (address, bytecode) in extra { state.setAccount(address, balance: .zero, nonce: 1, code: hexToBytes(bytecode)!) }
+    let evm = EVM(fork: fork, state: state)
+    evm.tierPolicy = tier
+    evm.block.gasLimit = 30_000_000
+    evm.block.number = 100
+    evm.block.timestamp = 1000
+    var tx = Transaction()
+    tx.sender = sender
+    tx.to = target
+    tx.data = hexToBytes(input)!
+    tx.gasLimit = gas
+    tx.value = value
+    let result = evm.transact(tx)
+    return Run(result: result, output: Array(evm.output), evm: evm)
+}
+
+let tiers: [TierPolicy] = [.baseline, .fused, .adaptive]
+
+final class EVMTests: XCTestCase {
+    func word(_ run: Run) -> UInt256 { UInt256(bigEndianBytes: run.output) }
+
+    /// Wraps code that leaves one word on the stack so it returns that word.
+    func returning(_ body: String) -> String { body + "5f5260205ff3" }
+
+    func testArithmeticOnEveryTier() {
+        for tier in tiers {
+            XCTAssertEqual(word(execute(returning("6002600301"), tier: tier)), UInt256(5))
+            XCTAssertEqual(word(execute(returning("6003600a03"), tier: tier)), UInt256(7))
+            XCTAssertEqual(word(execute(returning("6003600a04"), tier: tier)), UInt256(3))
+            XCTAssertEqual(word(execute(returning("6003600a06"), tier: tier)), UInt256(1))
+            XCTAssertEqual(word(execute(returning("6007600560040860020a"), tier: tier)), UInt256(4))
+            XCTAssertEqual(word(execute(returning("600560030260ff16"), tier: tier)), UInt256(15))
+            XCTAssertEqual(word(execute(returning("60016004 1b".replacingOccurrences(of: " ", with: "")), tier: tier)), UInt256(16))
+            XCTAssertEqual(word(execute(returning("60ff60041c"), tier: tier)), UInt256(15))
+            XCTAssertEqual(word(execute(returning("60011e"), tier: tier)), UInt256(255))
+        }
+    }
+
+    func testExactGasForStraightLineCode() {
+        for tier in tiers {
+            // PUSH1 PUSH1 ADD STOP: 21000 + 3 + 3 + 3.
+            let run = execute("600160020100", tier: tier)
+            XCTAssertTrue(run.result.success)
+            XCTAssertEqual(run.result.gasUsed, 21009)
+        }
+    }
+
+    func testLoopSumsOneToTen() {
+        // acc = 0; i = 10; do { acc += i; i -= 1 } while (i != 0); return acc
+        // PUSH0 PUSH1 10 JUMPDEST DUP1 SWAP2 ADD SWAP1 PUSH1 1 SWAP1 SUB DUP1 PUSH1 3 JUMPI POP PUSH0 MSTORE PUSH1 32 PUSH0 RETURN
+        let code = "5f600a5b809101906001900380600357505f5260205ff3"
+        var gasByTier = [UInt64]()
+        for tier in tiers {
+            let run = execute(code, tier: tier)
+            XCTAssertTrue(run.result.success, "tier \(tier)")
+            XCTAssertEqual(word(run), UInt256(55), "tier \(tier)")
+            gasByTier.append(run.result.gasUsed)
+        }
+        XCTAssertEqual(gasByTier[0], gasByTier[1])
+        XCTAssertEqual(gasByTier[0], gasByTier[2])
+    }
+
+    func testInvalidJumpHaltsAndConsumesAllGas() {
+        for tier in tiers {
+            let run = execute("600456", tier: tier, gas: 100_000)
+            XCTAssertFalse(run.result.success)
+            XCTAssertEqual(run.result.gasUsed, 100_000)
+            // A JUMPDEST byte inside PUSH data is not a valid destination.
+            let inPush = execute("6003565b00", tier: tier, gas: 100_000)
+            XCTAssertTrue(inPush.result.success)
+            let pushData = execute("600456615b5b00", tier: tier, gas: 100_000)
+            XCTAssertFalse(pushData.result.success)
+        }
+    }
+
+    func testStackUnderflowAndOverflowHalt() {
+        for tier in tiers {
+            XCTAssertFalse(execute("01", tier: tier).result.success)
+            // 1025 pushes overflow the stack.
+            let overflow = String(repeating: "5f", count: 1025) + "00"
+            XCTAssertFalse(execute(overflow, tier: tier, gas: 100_000).result.success)
+            let full = String(repeating: "5f", count: 1024) + "00"
+            XCTAssertTrue(execute(full, tier: tier, gas: 100_000).result.success)
+        }
+    }
+
+    func testStorageGasAndRefund() {
+        for tier in tiers {
+            // SSTORE(0, 1) on a cold empty slot: 21000 + 3 + 2 + 22100.
+            let set = execute("60015f5500", tier: tier)
+            XCTAssertEqual(set.result.gasUsed, 21000 + 5 + 22100)
+            XCTAssertEqual(set.evm.state.storageValue(target, .zero), .one)
+            // Clearing a nonzero slot: 5000 with a 4800 refund, capped at gasUsed / 5.
+            let clear = execute("5f5f5500", tier: tier, storage: [(.zero, UInt256(7))])
+            let before = UInt64(21000 + 4 + 5000)
+            XCTAssertEqual(clear.result.gasUsed, before - min(4800, before / 5))
+            XCTAssertEqual(clear.evm.state.storageValue(target, .zero), .zero)
+        }
+    }
+
+    func testRevertRollsBackState() {
+        for tier in tiers {
+            let run = execute("60015f555f5ffd", tier: tier)
+            XCTAssertFalse(run.result.success)
+            XCTAssertEqual(run.evm.state.storageValue(target, .zero), .zero)
+        }
+    }
+
+    func testCallReturnsDataAndStaticCallBlocksWrites() {
+        // Callee returns 0x2a; a second callee tries to SSTORE.
+        let returns42 = "602a5f5260205ff3"
+        let writes = "60015f5500"
+        let dd = "73dddddddddddddddddddddddddddddddddddddddd"
+        // CALL(gas, other, 0, 0, 0, 0, 32) then return memory[0..32].
+        let call = "60205f5f5f5f" + dd + "5af15060205ff3"
+        // STATICCALL(gas, other, 0, 0, 0, 0) and return its success flag.
+        let staticCall = "5f5f5f5f" + dd + "5afa5f5260205ff3"
+        for tier in tiers {
+            XCTAssertEqual(word(execute(call, tier: tier, extra: [(other, returns42)])), UInt256(42))
+            XCTAssertEqual(word(execute(staticCall, tier: tier, extra: [(other, writes)])), .zero)
+            XCTAssertEqual(word(execute(staticCall, tier: tier, extra: [(other, returns42)])), .one)
+        }
+    }
+
+    func testDelegateCallUsesCallerStorage() {
+        let writes = "602a5f5500"
+        let dd = "73dddddddddddddddddddddddddddddddddddddddd"
+        let delegate = "5f5f5f5f" + dd + "5af400"
+        for tier in tiers {
+            let run = execute(delegate, tier: tier, extra: [(other, writes)])
+            XCTAssertTrue(run.result.success)
+            XCTAssertEqual(run.evm.state.storageValue(target, .zero), UInt256(42))
+            XCTAssertEqual(run.evm.state.storageValue(other, .zero), .zero)
+        }
+    }
+
+    func testCreateDeploysCodeAtDerivedAddress() {
+        // Init code returns the single byte 0x00: PUSH1 0 PUSH1 0 MSTORE8 PUSH1 1 PUSH1 0 RETURN.
+        // MSTORE(0, initcode) leaves the 7 bytes at memory[25..<32]; CREATE(0, 25, 7); return the address.
+        let initcode = "5f5f5360015ff3"
+        let code = "66" + initcode + "5f52" + "600760195ff0" + "5f5260205ff3"
+        for tier in tiers {
+            let run = execute(code, tier: tier)
+            XCTAssertTrue(run.result.success)
+            let created = Address(word: word(run))
+            XCTAssertEqual(created, run.evm.createAddress(target, 1))
+            let index = run.evm.state.accountIndex(created)
+            XCTAssertEqual(run.evm.state.accounts[index].code?.bytes, [0])
+            XCTAssertEqual(run.evm.state.accounts[index].nonce, 1)
+        }
+    }
+
+    func testKnownCreateAddresses() {
+        let evm = EVM(fork: .osaka)
+        let deployer = Address(hex: "0x6ac7ea33f8831ea9dcc53393aaa88b25a785dbf0")!
+        XCTAssertEqual(evm.createAddress(deployer, 0), Address(hex: "0xcd234a471b72ba2f1ccf0a70fcaba648a5eecd8d")!)
+        XCTAssertEqual(evm.createAddress(deployer, 1), Address(hex: "0x343c43a37d37dff08ae8c4a11544c718abb4fcf8")!)
+        // EIP-1014 example 1.
+        let created = evm.create2Address(.zero, .zero, keccak256([0x00]))
+        XCTAssertEqual(created, Address(hex: "0x4d1a2e2bb4f88f0250f26ffff098b0b30b26bf38")!)
+    }
+
+    func testSelfdestructRules() {
+        let dd = "73dddddddddddddddddddddddddddddddddddddddd"
+        // Before Cancun the account is deleted; from Cancun only the balance moves.
+        let london = execute(dd + "ff", fork: .london)
+        XCTAssertTrue(london.result.success)
+        XCTAssertFalse(london.evm.state.accounts[london.evm.state.accountIndex(target)].exists)
+        XCTAssertEqual(london.evm.state.accounts[london.evm.state.accountIndex(other)].balance, UInt256(1000))
+        let cancun = execute(dd + "ff", fork: .cancun)
+        let index = cancun.evm.state.accountIndex(target)
+        XCTAssertTrue(cancun.evm.state.accounts[index].exists)
+        XCTAssertEqual(cancun.evm.state.accounts[index].balance, .zero)
+        XCTAssertNotNil(cancun.evm.state.accounts[index].code)
+    }
+
+    func testForkGatesOpcodes() {
+        // PUSH0 is undefined before Shanghai; CLZ before Osaka.
+        XCTAssertFalse(execute("5f00", fork: .paris).result.success)
+        XCTAssertTrue(execute("5f00", fork: .shanghai).result.success)
+        XCTAssertFalse(execute("60011e00", fork: .prague).result.success)
+        XCTAssertTrue(execute("60011e00", fork: .osaka).result.success)
+    }
+
+    func testTransactionValidation() {
+        let state = State()
+        state.setAccount(sender, balance: UInt256(1_000_000), nonce: 5, code: [])
+        let evm = EVM(fork: .osaka, state: state)
+        evm.block.gasLimit = 30_000_000
+        var tx = Transaction()
+        tx.sender = sender
+        tx.to = target
+        tx.gasLimit = 20_999
+        XCTAssertEqual(evm.transact(tx).error, .intrinsicGasTooLow)
+        tx.gasLimit = 21_000
+        tx.nonce = 4
+        XCTAssertEqual(evm.transact(tx).error, .nonceTooLow)
+        tx.nonce = 6
+        XCTAssertEqual(evm.transact(tx).error, .nonceTooHigh)
+        tx.nonce = 5
+        tx.gasPrice = UInt256(1000)
+        XCTAssertEqual(evm.transact(tx).error, .insufficientFunds)
+        tx.gasPrice = .one
+        tx.gasLimit = 16_777_217
+        XCTAssertEqual(evm.transact(tx).error, .gasLimitExceedsMaximum)
+        tx.gasLimit = 21_000
+        let ok = evm.transact(tx)
+        XCTAssertNil(ok.error)
+        XCTAssertEqual(ok.gasUsed, 21_000)
+        XCTAssertEqual(state.accounts[state.accountIndex(sender)].balance, UInt256(1_000_000 - 21_000))
+        XCTAssertEqual(state.accounts[state.accountIndex(sender)].nonce, 6)
+    }
+
+    func testSimulateLeavesStateUntouched() {
+        let state = State()
+        state.setAccount(sender, balance: UInt256(0, 1, 0, 0), nonce: 0, code: [])
+        state.setAccount(target, balance: .zero, nonce: 1, code: hexToBytes("60015f5500")!)
+        let evm = EVM(fork: .osaka, state: state)
+        evm.block.gasLimit = 30_000_000
+        let rootBefore = state.stateRoot()
+        var tx = Transaction()
+        tx.sender = sender
+        tx.to = target
+        tx.gasLimit = 100_000
+        let first = evm.simulate(tx)
+        let second = evm.simulate(tx)
+        XCTAssertTrue(first.success)
+        XCTAssertEqual(first.gasUsed, second.gasUsed)
+        XCTAssertEqual(state.stateRoot(), rootBefore)
+        XCTAssertEqual(state.storageValue(target, .zero), .zero)
+    }
+
+    func testPrecompilesThroughCalls() {
+        // STATICCALL identity (0x04) with 32 bytes of 0xaa.. and return the copy.
+        let code = "7f" + String(repeating: "aa", count: 32) + "5f52" + "6020602060205f6004" + "5afa50" + "60206020f3"
+        for tier in tiers {
+            let run = execute(code, tier: tier)
+            XCTAssertTrue(run.result.success)
+            XCTAssertEqual(run.output, [UInt8](repeating: 0xAA, count: 32))
+        }
+        // A transaction straight to SHA256 with empty input.
+        let state = State()
+        state.setAccount(sender, balance: UInt256(0, 1, 0, 0), nonce: 0, code: [])
+        let evm = EVM(fork: .osaka, state: state)
+        evm.block.gasLimit = 30_000_000
+        var tx = Transaction()
+        tx.sender = sender
+        tx.to = Address(hex: "0x02")!
+        tx.gasLimit = 100_000
+        let result = evm.transact(tx)
+        XCTAssertTrue(result.success)
+        XCTAssertEqual(result.gasUsed, 21_060)
+        XCTAssertEqual(bytesToHex(Array(evm.output)), "0xe3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")
+    }
+
+    func testTiersAgreeOnMixedProgram() {
+        // acc = 0; for i in 5...1 { acc += keccak256(i) & 0xff }; sstore(0, acc); return acc.
+        // Exercises PUSH+MSTORE, PUSH+AND, DUP+ADD, SWAP1+SUB and compare-and-branch fusion.
+        let code = "5f60055b805f5260205f2060ff1682019150600190038060035750805f555f5260205ff3"
+        var reference: (UInt64, [UInt8], UInt256)?
+        for tier in tiers {
+            let run = execute(code, tier: tier)
+            XCTAssertTrue(run.result.success, "tier \(tier)")
+            XCTAssertEqual(run.evm.state.storageValue(target, .zero), word(run))
+            XCTAssertFalse(word(run).isZero)
+            let observed = (run.result.gasUsed, run.output, run.evm.state.stateRoot())
+            if let reference {
+                XCTAssertEqual(reference.0, observed.0, "gas on \(tier)")
+                XCTAssertEqual(reference.1, observed.1, "output on \(tier)")
+                XCTAssertEqual(reference.2, observed.2, "state root on \(tier)")
+            } else {
+                reference = observed
+            }
+        }
+    }
+
+    func testAnalyzerFusesAndResolvesJumps() {
+        let evm = EVM(fork: .osaka)
+        // PUSH1 4; JUMP; INVALID; JUMPDEST; PUSH1 1; PUSH1 2; ADD; ISZERO; PUSH1 4; JUMPI; STOP
+        let code = Code(hexToBytes("600456fe5b600160020115600457" + "00")!)
+        let schedule = evm.analyze(code)
+        let ops = (0..<schedule.count).map { schedule.items[$0].op }
+        XCTAssertEqual(ops, [.block, .jumpStatic, .block, .pushSmall, .addImm, .iszeroJumpi, .block, .stop])
+        // Both jumps point at the JUMPDEST's block header.
+        XCTAssertEqual(schedule.items[1].imm, 2)
+        XCTAssertEqual(schedule.items[5].imm, 2)
+        // First block: PUSH1 + JUMP = 3 + 8. Second: JUMPDEST + 2 PUSH + ADD + ISZERO + PUSH + JUMPI.
+        XCTAssertEqual(schedule.items[0].b, 11)
+        XCTAssertEqual(schedule.items[2].b, 1 + 3 + 3 + 3 + 3 + 3 + 10)
+        XCTAssertEqual(schedule.jumpMap[4], 2)
+        XCTAssertEqual(schedule.jumpMap[0], -1)
+    }
+}
+
+final class TrieTests: XCTestCase {
+    func testRLP() {
+        XCTAssertEqual(RLP.bytes(Array("dog".utf8)), [0x83, 0x64, 0x6F, 0x67])
+        XCTAssertEqual(RLP.list([RLP.bytes(Array("cat".utf8)), RLP.bytes(Array("dog".utf8))]), [0xC8, 0x83, 0x63, 0x61, 0x74, 0x83, 0x64, 0x6F, 0x67])
+        XCTAssertEqual(RLP.bytes([]), [0x80])
+        XCTAssertEqual(RLP.scalar(.zero), [0x80])
+        XCTAssertEqual(RLP.scalar(UInt256(15)), [0x0F])
+        XCTAssertEqual(RLP.scalar(UInt256(1024)), [0x82, 0x04, 0x00])
+        let long = [UInt8](repeating: 0x61, count: 56)
+        XCTAssertEqual(Array(RLP.bytes(long).prefix(2)), [0xB8, 56])
+        let encoded = RLP.list([RLP.scalar(UInt256(1)), RLP.bytes(long)])
+        let item = RLP.decode(encoded, at: 0)!
+        XCTAssertTrue(item.isList)
+        let children = RLP.children(encoded, of: item)!
+        XCTAssertEqual(children.count, 2)
+        XCTAssertEqual(Array(encoded[children[1].payload]), long)
+    }
+
+    func testHashConstants() {
+        XCTAssertEqual(keccak256([]), emptyCodeHash)
+        XCTAssertEqual(keccak256([0x80]), emptyTrieRoot)
+        XCTAssertEqual(Trie.root([]), emptyTrieRoot)
+        XCTAssertEqual(bytesToHex(keccak256(Array("abc".utf8)).bigEndianBytes), "0x4e03657aea45a94fc7d47ba826c8d667c0d1e6e33a64a036ec44f58fa12d6c45")
+    }
+
+    func testSecureTrieVector() {
+        // ethereum/tests TrieTests/trieanyorder_secureTrie.json, case "puppy".
+        func root(_ pairs: [(String, String)]) -> String {
+            let entries = pairs.map { (key: keccak256(Array($0.0.utf8)), value: Array($0.1.utf8)) }
+            return bytesToHex(Trie.root(entries).bigEndianBytes)
+        }
+        XCTAssertEqual(
+            root([("do", "verb"), ("horse", "stallion"), ("doge", "coin"), ("dog", "puppy")]),
+            "0x29b235a58c3c25ab83010c327d5932bcf05324b7d6b1185e650798034783ca9d")
+    }
+
+    func testStateRootIgnoresNonexistentAccountsAndZeroSlots() {
+        let state = State()
+        XCTAssertEqual(state.stateRoot(), emptyTrieRoot)
+        _ = state.accountIndex(other)
+        XCTAssertEqual(state.stateRoot(), emptyTrieRoot)
+        state.setAccount(target, balance: .one, nonce: 0, code: [])
+        let plain = state.stateRoot()
+        state.setStorage(target, UInt256(1), .zero)
+        XCTAssertEqual(state.stateRoot(), plain)
+        state.setStorage(target, UInt256(1), UInt256(2))
+        XCTAssertNotEqual(state.stateRoot(), plain)
+    }
+}
