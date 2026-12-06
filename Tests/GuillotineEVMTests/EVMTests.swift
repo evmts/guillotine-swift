@@ -599,3 +599,144 @@ final class LogTests: XCTestCase {
         XCTAssertEqual(run.evm.state.logsHash(), keccak256(RLP.list(payload: payload)))
     }
 }
+
+/// Slot table: memo, dense indices and index-based undo.
+extension EVMTests {
+    func testMemoHitAfterRevertSeesRestoredValue() {
+        let state = State()
+        state.setAccount(target, balance: .zero, nonce: 1, code: [])
+        state.setStorage(target, .one, UInt256(7))
+        let i = state.accountIndex(target)
+        state.beginTransaction()
+        XCTAssertEqual(state.sstore(i, .one, UInt256(8)).original, UInt256(7))
+        let snap = state.snapshot()
+        _ = state.sstore(i, .one, .zero)
+        XCTAssertEqual(state.accounts[i].storageCount, 0)
+        XCTAssertEqual(state.sload(i, .one).0, .zero)
+        state.revert(to: snap)
+        let (value, cold) = state.sload(i, .one)
+        XCTAssertEqual(value, UInt256(8))
+        XCTAssertFalse(cold)
+        XCTAssertEqual(state.accounts[i].storageCount, 1)
+        state.revert(to: Snapshot(journal: 0, logs: 0, logData: 0, refund: 0))
+        XCTAssertEqual(state.storageValue(target, .one), UInt256(7))
+        XCTAssertTrue(state.sload(i, .one).1)
+    }
+
+    func testSlotsSurviveTableGrowth() {
+        let state = State()
+        state.setAccount(target, balance: .zero, nonce: 1, code: [])
+        let i = state.accountIndex(target)
+        // Small keys and keys that differ only in the high limbs.
+        let keys = (0..<1500).map { n in n % 2 == 0 ? UInt256(UInt64(n)) : UInt256(0, 0, 0, UInt64(n)) }
+        for (n, key) in keys.prefix(10).enumerated() { state.setStorage(target, key, UInt256(UInt64(n + 1))) }
+        state.beginTransaction()
+        // Warm and memoize the early slots before the table grows several times.
+        for n in 0..<10 { XCTAssertEqual(state.sload(i, keys[n]).0, UInt256(UInt64(n + 1))) }
+        for (n, key) in keys.enumerated() { _ = state.sstore(i, key, UInt256(UInt64(n + 1000))) }
+        for (n, key) in keys.enumerated() {
+            let (value, cold) = state.sload(i, key)
+            XCTAssertEqual(value, UInt256(UInt64(n + 1000)))
+            XCTAssertFalse(cold)
+        }
+        XCTAssertEqual(state.accounts[i].storageCount, Int32(keys.count))
+        state.revert(to: Snapshot(journal: 0, logs: 0, logData: 0, refund: 0))
+        for (n, key) in keys.enumerated() {
+            XCTAssertEqual(state.storageValue(target, key), n < 10 ? UInt256(UInt64(n + 1)) : .zero)
+        }
+        XCTAssertEqual(state.accounts[i].storageCount, 10)
+        state.beginTransaction()
+        XCTAssertTrue(state.sload(i, keys[0]).1)
+        // Pre-state writes that grow the table land in the moved entries.
+        for (n, key) in keys.enumerated() { state.setStorage(other, key, UInt256(UInt64(n + 1))) }
+        for (n, key) in keys.enumerated() { XCTAssertEqual(state.storageValue(other, key), UInt256(UInt64(n + 1))) }
+        XCTAssertEqual(state.accounts[state.accountIndex(other)].storageCount, Int32(keys.count))
+    }
+
+    func testSameKeyUnderTwoAccounts() {
+        let state = State()
+        let a = state.accountIndex(target)
+        let b = state.accountIndex(other)
+        state.beginTransaction()
+        _ = state.sstore(a, .one, UInt256(1))
+        XCTAssertEqual(state.sload(b, .one).0, .zero)
+        _ = state.sstore(b, .one, UInt256(2))
+        XCTAssertEqual(state.sload(a, .one).0, UInt256(1))
+        XCTAssertEqual(state.sload(b, .one).0, UInt256(2))
+        state.tstore(a, .one, UInt256(3))
+        XCTAssertEqual(state.tload(b, .one), .zero)
+        XCTAssertEqual(state.tload(a, .one), UInt256(3))
+    }
+
+    func testDeletedAccountDoesNotSeeOldSlots() {
+        let state = State()
+        state.setAccount(target, balance: .one, nonce: 1, code: [0])
+        state.setStorage(target, .one, UInt256(5))
+        let i = state.accountIndex(target)
+        state.beginTransaction()
+        XCTAssertEqual(state.sload(i, .one).0, UInt256(5))
+        state.markDestructed(i)
+        state.finalizeTransaction(deleteTouchedEmpty: true)
+        XCTAssertFalse(state.accounts[i].exists)
+        // The memo still holds the old slot; the incarnation check must reject it.
+        let (value, cold) = state.sload(i, .one)
+        XCTAssertEqual(value, .zero)
+        XCTAssertTrue(cold)
+        XCTAssertEqual(state.storageValue(target, .one), .zero)
+        XCTAssertEqual(state.accounts[i].storageCount, 0)
+        // Undoing the deletion (as `simulate` does) brings the old storage back.
+        state.revert(to: Snapshot(journal: 0, logs: 0, logData: 0, refund: 0))
+        XCTAssertEqual(state.storageValue(target, .one), UInt256(5))
+        XCTAssertEqual(state.accounts[i].storageCount, 1)
+        // Deleting for real, then re-creating, starts from empty storage.
+        state.beginTransaction()
+        state.markDestructed(i)
+        state.finalizeTransaction(deleteTouchedEmpty: true)
+        state.beginTransaction()
+        state.ensureExists(i)
+        XCTAssertEqual(state.sload(i, .one).0, .zero)
+        _ = state.sstore(i, UInt256(2), UInt256(9))
+        XCTAssertEqual(state.storageValue(target, .one), .zero)
+        XCTAssertEqual(state.storageValue(target, UInt256(2)), UInt256(9))
+        XCTAssertEqual(state.accounts[i].storageCount, 1)
+    }
+
+    func testTransientStorageClearedAcrossTransactions() {
+        let state = State()
+        let i = state.accountIndex(target)
+        state.beginTransaction()
+        state.tstore(i, .one, UInt256(4))
+        let snap = state.snapshot()
+        state.tstore(i, .one, UInt256(5))
+        state.revert(to: snap)
+        XCTAssertEqual(state.tload(i, .one), UInt256(4))
+        state.beginTransaction()
+        XCTAssertEqual(state.tload(i, .one), .zero)
+        // Through the EVM: return TLOAD(0), then TSTORE(0, 1). Every transaction sees zero.
+        let code = "5f5c" + "60015f5d" + "5f5260205ff3"
+        for tier in tiers {
+            let run = execute(code, tier: tier)
+            XCTAssertEqual(word(run), .zero)
+            var tx = Transaction()
+            tx.sender = sender
+            tx.to = target
+            tx.gasLimit = 100_000
+            tx.nonce = 1
+            XCTAssertTrue(run.evm.transact(tx).success)
+            XCTAssertEqual(UInt256(bigEndianBytes: Array(run.evm.output)), .zero)
+        }
+    }
+
+    func testSlotColdAgainAfterRevertedSubcall() {
+        let dd = "73dddddddddddddddddddddddddddddddddddddddd"
+        // DELEGATECALL other (it reads our slot 0), then return the gas of PUSH0 SLOAD POP GAS.
+        let code = "5f5f5f5f" + dd + "5af450" + "5a5f54505a9003" + "5f5260205ff3"
+        for tier in tiers {
+            let reverted = execute(code, tier: tier, extra: [(other, "5f54505f5ffd")], storage: [(.zero, UInt256(3))])
+            XCTAssertTrue(reverted.result.success)
+            XCTAssertEqual(word(reverted), UInt256(2 + 2100 + 2 + 2), "tier \(tier)")
+            let kept = execute(code, tier: tier, extra: [(other, "5f545000")], storage: [(.zero, UInt256(3))])
+            XCTAssertEqual(word(kept), UInt256(2 + 100 + 2 + 2), "tier \(tier)")
+        }
+    }
+}

@@ -166,104 +166,191 @@ struct SlotEntry {
     var current: UInt256
     /// Value at the start of transaction `epoch`.
     var original: UInt256
-    /// Owning account index; -1 marks an empty table position.
+    /// Owning account index; -1 only in the sentinel entry 0.
     var account: Int32
     /// Storage generation of the owning account this slot belongs to.
     var incarnation: UInt32
     /// Transaction epoch of the first access: the slot is warm in that transaction. For
     /// transient storage, the transaction the value belongs to.
     var epoch: UInt32
+    /// Bucket hash of (account, incarnation, key), kept so growth never rehashes a key.
+    var hash: UInt32
 }
 
-/// Open-addressing hash table of storage slots keyed by (account, incarnation, key).
+/// Storage slots keyed by (account, incarnation, key).
+///
+/// Slots live in an append-only dense array, so a slot index stays valid for the life of
+/// the table (until `reset`): undo records and the memo hold indices, never pointers.
+/// An open-addressing bucket array maps the key to the index, and a 64-line direct-mapped
+/// memo of recent indices answers repeated accesses without hashing the key fully or
+/// probing. A memo line is only a hint: every hit is checked against the entry's
+/// account, incarnation and key, so growth, incarnation bumps and resets cannot make it
+/// return a wrong slot.
+///
+/// Entry 0 is a sentinel that never matches (account -1) and reads as a zero, cold slot.
 /// Entries are never removed; a deleted account's slots are orphaned by its incarnation.
 struct SlotTable {
+    /// Dense slots; valid for `1..<count`.
     private(set) var entries: UnsafeMutablePointer<SlotEntry>
-    private(set) var mask: Int
-    private(set) var used = 0
+    private(set) var count = 1
+    private var capacity: Int
+    /// Each bucket is `hash << 32 | index`; 0 marks an empty bucket (index 0 is the sentinel).
+    /// The low bits of the hash pick the bucket; the rest reject most mismatches unread.
+    private var buckets: UnsafeMutablePointer<UInt64>
+    private var mask: Int
+    /// Slot index per memo line.
+    private let memo: UnsafeMutablePointer<UInt32>
+    static let memoLines = 64
 
-    init(capacity: Int = 64) {
-        mask = capacity - 1
-        entries = SlotTable.allocate(capacity)
-    }
+    /// Number of slots, the sentinel excluded.
+    var used: Int { count - 1 }
 
-    private static func allocate(_ capacity: Int) -> UnsafeMutablePointer<SlotEntry> {
-        let entries = UnsafeMutablePointer<SlotEntry>.allocate(capacity: capacity)
-        let empty = SlotEntry(key: .zero, current: .zero, original: .zero, account: -1, incarnation: 0, epoch: 0)
-        entries.initialize(repeating: empty, count: capacity)
-        return entries
+    init() {
+        capacity = 64
+        entries = UnsafeMutablePointer<SlotEntry>.allocate(capacity: 64)
+        entries.initialize(to: SlotEntry(key: .zero, current: .zero, original: .zero, account: -1, incarnation: 0, epoch: 0, hash: 0))
+        mask = 127
+        buckets = UnsafeMutablePointer<UInt64>.allocate(capacity: 128)
+        buckets.initialize(repeating: 0, count: 128)
+        memo = UnsafeMutablePointer<UInt32>.allocate(capacity: SlotTable.memoLines)
+        memo.initialize(repeating: 0, count: SlotTable.memoLines)
     }
 
     func deallocate() {
         entries.deallocate()
+        buckets.deallocate()
+        memo.deallocate()
+    }
+
+    /// Memo line of a slot: a cheap fold of every key limb and the account.
+    @inline(__always)
+    private static func line(_ account: Int32, _ key: UInt256) -> Int {
+        let folded = key.w0 ^ ((key.w1 << 17) | (key.w1 >> 47)) ^ ((key.w2 << 31) | (key.w2 >> 33)) ^ ((key.w3 << 47) | (key.w3 >> 17))
+        let h = (folded ^ (UInt64(UInt32(bitPattern: account)) &* 0xD6E8_FEB8_6659_FD93)) &* 0x9E37_79B9_7F4A_7C15
+        return Int(truncatingIfNeeded: h >> 58)
     }
 
     @inline(__always)
-    private func position(_ account: Int32, _ incarnation: UInt32, _ key: UInt256) -> Int {
+    private static func hash(_ account: Int32, _ incarnation: UInt32, _ key: UInt256) -> UInt32 {
         // Small integer keys need only one multiplicative mix before folding.
         let hash = key.fitsUInt64 ? key.w0 &* 0x9E37_79B9_7F4A_7C15 : key.mixed
         let h = hash ^ (UInt64(UInt32(bitPattern: account)) &* 0xD6E8_FEB8_6659_FD93) ^ (UInt64(incarnation) &* 0xC2B2_AE3D_27D4_EB4F)
-        return Int(truncatingIfNeeded: h ^ (h >> 29)) & mask
+        return UInt32(truncatingIfNeeded: (h ^ (h >> 29)) >> 32)
     }
 
-    /// The entry of the slot, or nil when the slot was never accessed.
     @inline(__always)
-    func find(_ account: Int32, _ incarnation: UInt32, _ key: UInt256) -> UnsafeMutablePointer<SlotEntry>? {
-        var i = position(account, incarnation, key)
+    private func matches(_ index: Int, _ account: Int32, _ incarnation: UInt32, _ key: UInt256) -> Bool {
+        let entry = entries + index
+        return entry.pointee.account == account && entry.pointee.incarnation == incarnation && entry.pointee.key == key
+    }
+
+    /// Index of the slot, or 0 (the zero, cold sentinel) when the slot was never accessed.
+    @inline(__always)
+    func find(_ account: Int32, _ incarnation: UInt32, _ key: UInt256) -> Int {
+        let line = SlotTable.line(account, key)
+        let hit = Int(memo[line])
+        if matches(hit, account, incarnation, key) { return hit }
+        return probe(account, incarnation, key, line)
+    }
+
+    /// Index of the slot, inserted as zero and cold when absent.
+    @inline(__always)
+    mutating func findOrInsert(_ account: Int32, _ incarnation: UInt32, _ key: UInt256) -> Int {
+        let line = SlotTable.line(account, key)
+        let hit = Int(memo[line])
+        if matches(hit, account, incarnation, key) { return hit }
+        let h = SlotTable.hash(account, incarnation, key)
+        let (index, bucket) = locate(h, account, incarnation, key)
+        if index == 0 { return insert(h, account, incarnation, key, bucket, line) }
+        memo[line] = UInt32(truncatingIfNeeded: index)
+        return index
+    }
+
+    /// Bucket search: the slot index (0 when absent) and the bucket where the search stopped.
+    @inline(__always)
+    private func locate(_ h: UInt32, _ account: Int32, _ incarnation: UInt32, _ key: UInt256) -> (index: Int, bucket: Int) {
+        let tag = UInt64(h)
+        var i = Int(h) & mask
         while true {
-            let entry = entries + i
-            if entry.pointee.account < 0 { return nil }
-            if entry.pointee.account == account && entry.pointee.incarnation == incarnation && entry.pointee.key == key { return entry }
+            let bucket = buckets[i]
+            if bucket == 0 { return (0, i) }
+            if bucket >> 32 == tag {
+                let index = Int(truncatingIfNeeded: UInt32(truncatingIfNeeded: bucket))
+                if matches(index, account, incarnation, key) { return (index, i) }
+            }
             i = (i &+ 1) & mask
         }
     }
 
-    /// The entry of the slot, inserted as zero and cold when absent. The pointer is valid until the next insertion.
-    @inline(__always)
-    mutating func findOrInsert(_ account: Int32, _ incarnation: UInt32, _ key: UInt256) -> UnsafeMutablePointer<SlotEntry> {
-        var i = position(account, incarnation, key)
-        while true {
-            let entry = entries + i
-            if entry.pointee.account < 0 { break }
-            if entry.pointee.account == account && entry.pointee.incarnation == incarnation && entry.pointee.key == key { return entry }
-            i = (i &+ 1) & mask
-        }
-        return insert(account, incarnation, key, at: i)
-    }
-
+    /// Memo miss without insertion. Mutates only the memo, through its pointer.
     @inline(never)
-    private mutating func insert(_ account: Int32, _ incarnation: UInt32, _ key: UInt256, at index: Int) -> UnsafeMutablePointer<SlotEntry> {
-        var i = index
-        if (used + 1) * 8 > (mask + 1) * 5 {
-            grow()
-            i = position(account, incarnation, key)
-            while entries[i].account >= 0 { i = (i &+ 1) & mask }
-        }
-        used += 1
-        entries[i] = SlotEntry(key: key, current: .zero, original: .zero, account: account, incarnation: incarnation, epoch: 0)
-        return entries + i
+    private func probe(_ account: Int32, _ incarnation: UInt32, _ key: UInt256, _ line: Int) -> Int {
+        let index = locate(SlotTable.hash(account, incarnation, key), account, incarnation, key).index
+        if index != 0 { memo[line] = UInt32(truncatingIfNeeded: index) }
+        return index
     }
 
-    private mutating func grow() {
-        let old = entries
-        let oldCapacity = mask + 1
-        let capacity = oldCapacity * 2
-        entries = SlotTable.allocate(capacity)
-        mask = capacity - 1
-        for j in 0..<oldCapacity where old[j].account >= 0 {
-            var i = position(old[j].account, old[j].incarnation, old[j].key)
-            while entries[i].account >= 0 { i = (i &+ 1) & mask }
-            entries[i] = old[j]
+    /// Appends an absent slot as zero and cold; `bucket` is the empty bucket `locate` stopped at.
+    @inline(never)
+    private mutating func insert(_ h: UInt32, _ account: Int32, _ incarnation: UInt32, _ key: UInt256, _ bucket: Int, _ line: Int) -> Int {
+        var bucket = bucket
+        if count == capacity { growEntries() }
+        if count * 8 > (mask + 1) * 5 {
+            growBuckets()
+            bucket = locate(h, account, incarnation, key).bucket
         }
-        old.deallocate()
+        let index = count
+        (entries + index).initialize(to: SlotEntry(key: key, current: .zero, original: .zero, account: account, incarnation: incarnation, epoch: 0, hash: h))
+        count += 1
+        buckets[bucket] = UInt64(h) << 32 | UInt64(index)
+        memo[line] = UInt32(truncatingIfNeeded: index)
+        return index
     }
 
-    /// Empties the table, keeping a small capacity.
-    mutating func reset() {
+    private mutating func growEntries() {
+        let fresh = UnsafeMutablePointer<SlotEntry>.allocate(capacity: capacity * 2)
+        fresh.moveInitialize(from: entries, count: count)
         entries.deallocate()
-        mask = 63
-        used = 0
-        entries = SlotTable.allocate(64)
+        entries = fresh
+        capacity *= 2
+    }
+
+    private mutating func growBuckets() {
+        let size = (mask + 1) * 2
+        buckets.deallocate()
+        buckets = UnsafeMutablePointer<UInt64>.allocate(capacity: size)
+        buckets.initialize(repeating: 0, count: size)
+        mask = size - 1
+        for index in 1..<count {
+            let h = entries[index].hash
+            var i = Int(h) & mask
+            while buckets[i] != 0 { i = (i &+ 1) & mask }
+            buckets[i] = UInt64(h) << 32 | UInt64(index)
+        }
+    }
+
+    /// Empties the table, keeping a small capacity. Invalidates every slot index.
+    mutating func reset() {
+        count = 1
+        if capacity > 64 {
+            let fresh = UnsafeMutablePointer<SlotEntry>.allocate(capacity: 64)
+            fresh.moveInitialize(from: entries, count: 1)
+            entries.deallocate()
+            entries = fresh
+            capacity = 64
+        }
+        if mask != 127 {
+            buckets.deallocate()
+            buckets = UnsafeMutablePointer<UInt64>.allocate(capacity: 128)
+            mask = 127
+        }
+        buckets.update(repeating: 0, count: 128)
+        memo.update(repeating: 0, count: SlotTable.memoLines)
+    }
+
+    /// Clears every warmth and transient-ownership tag.
+    func clearEpochs() {
+        for index in 1..<count { entries[index].epoch = 0 }
     }
 }
 
@@ -274,16 +361,19 @@ public struct LogEntry: Equatable {
     public var data: [UInt8]
 }
 
-/// One undo record. Plain data, appended to a flat buffer.
+/// One undo record (40 bytes). Plain data, appended to a flat buffer.
+///
+/// `index` is an account index, or a slot index in `slots` (`.storage`, `.warmSlot`) or
+/// `transient` (`.transient`). Slot indices are stable, so a revert never hashes.
 struct JournalEntry {
     enum Kind: UInt8 {
         case balance, nonce, code, storage, transient, warmAccount, warmSlot, touch, account
     }
 
+    /// The previous balance, nonce or slot value.
+    var value: UInt256
+    var index: Int32
     var kind: Kind
-    var account: Int32
-    var a: UInt256
-    var b: UInt256
 }
 
 public struct Snapshot {
@@ -442,7 +532,9 @@ public final class State {
     /// Sets a storage slot without journaling. For building pre-state.
     public func setStorage(_ address: Address, _ key: UInt256, _ value: UInt256) {
         let i = accountIndex(address)
-        let entry = slots.findOrInsert(Int32(i), accounts[i].incarnation, key)
+        // Resolve the index first: insertion can move `entries`.
+        let slot = slots.findOrInsert(Int32(i), accounts[i].incarnation, key)
+        let entry = slots.entries + slot
         if entry.pointee.current.isZero != value.isZero { accounts[i].storageCount += value.isZero ? -1 : 1 }
         entry.pointee.current = value
         entry.pointee.original = value
@@ -451,13 +543,14 @@ public final class State {
 
     public func storageValue(_ address: Address, _ key: UInt256) -> UInt256 {
         guard let i = existingIndex(address) else { return .zero }
-        return slots.find(Int32(i), accounts[i].incarnation, key)?.pointee.current ?? .zero
+        let slot = slots.find(Int32(i), accounts[i].incarnation, key)
+        return slots.entries[slot].current
     }
 
     @inline(__always)
-    func push(_ kind: JournalEntry.Kind, _ account: Int, _ a: UInt256 = .zero, _ b: UInt256 = .zero) {
+    func push(_ kind: JournalEntry.Kind, _ index: Int, _ value: UInt256 = .zero) {
         if journalCount == journalCapacity { growJournal() }
-        (journal + journalCount).initialize(to: JournalEntry(kind: kind, account: Int32(truncatingIfNeeded: account), a: a, b: b))
+        (journal + journalCount).initialize(to: JournalEntry(value: value, index: Int32(truncatingIfNeeded: index), kind: kind))
         journalCount &+= 1
     }
 
@@ -543,12 +636,13 @@ public final class State {
     /// Loads a slot and marks it warm. Returns the value and whether the slot was cold.
     @inline(__always)
     func sload(_ i: Int, _ key: UInt256) -> (UInt256, Bool) {
-        let entry = slots.findOrInsert(Int32(truncatingIfNeeded: i), accounts[i].incarnation, key)
+        let slot = slots.findOrInsert(Int32(truncatingIfNeeded: i), accounts[i].incarnation, key)
+        let entry = slots.entries + slot
         let current = entry.pointee.current
         if entry.pointee.epoch == epoch { return (current, false) }
         entry.pointee.original = current
         entry.pointee.epoch = epoch
-        push(.warmSlot, i, key)
+        push(.warmSlot, slot)
         return (current, true)
     }
 
@@ -556,17 +650,18 @@ public final class State {
     /// value before this store, and whether the slot was cold.
     @inline(__always)
     func sstore(_ i: Int, _ key: UInt256, _ value: UInt256) -> (original: UInt256, current: UInt256, cold: Bool) {
-        let entry = slots.findOrInsert(Int32(truncatingIfNeeded: i), accounts[i].incarnation, key)
+        let slot = slots.findOrInsert(Int32(truncatingIfNeeded: i), accounts[i].incarnation, key)
+        let entry = slots.entries + slot
         let current = entry.pointee.current
         var cold = false
         if entry.pointee.epoch != epoch {
             entry.pointee.original = current
             entry.pointee.epoch = epoch
-            push(.warmSlot, i, key)
+            push(.warmSlot, slot)
             cold = true
         }
         if current != value {
-            push(.storage, i, key, current)
+            push(.storage, slot, current)
             entry.pointee.current = value
             if current.isZero != value.isZero { accounts[i].storageCount += value.isZero ? -1 : 1 }
         }
@@ -576,17 +671,20 @@ public final class State {
     /// Transient storage (EIP-1153): a value is live only in the transaction that wrote it.
     @inline(__always)
     func tload(_ i: Int, _ key: UInt256) -> UInt256 {
-        guard let entry = transient.find(Int32(truncatingIfNeeded: i), 0, key), entry.pointee.epoch == epoch else { return .zero }
-        return entry.pointee.current
+        // An absent slot resolves to the sentinel, whose epoch 0 never matches.
+        let slot = transient.find(Int32(truncatingIfNeeded: i), 0, key)
+        let entry = transient.entries + slot
+        return entry.pointee.epoch == epoch ? entry.pointee.current : .zero
     }
 
     @inline(__always)
     func tstore(_ i: Int, _ key: UInt256, _ value: UInt256) {
-        let entry = transient.findOrInsert(Int32(truncatingIfNeeded: i), 0, key)
+        let slot = transient.findOrInsert(Int32(truncatingIfNeeded: i), 0, key)
+        let entry = transient.entries + slot
         let previous = entry.pointee.epoch == epoch ? entry.pointee.current : UInt256.zero
         entry.pointee.current = value
         entry.pointee.epoch = epoch
-        push(.transient, i, key, previous)
+        push(.transient, slot, previous)
     }
 
     // MARK: Logs
@@ -670,27 +768,29 @@ public final class State {
         while journalCount > snapshot.journal {
             journalCount -= 1
             let entry = journal[journalCount]
-            let i = Int(entry.account)
+            let i = Int(entry.index)
             switch entry.kind {
             case .balance:
-                accounts[i].balance = entry.a
+                accounts[i].balance = entry.value
             case .nonce:
-                accounts[i].nonce = entry.a.w0
+                accounts[i].nonce = entry.value.w0
             case .code:
                 accounts[i].code = codeUndo.removeLast()
             case .storage:
-                if let slot = slots.find(entry.account, accounts[i].incarnation, entry.a) {
-                    if slot.pointee.current.isZero != entry.b.isZero { accounts[i].storageCount += entry.b.isZero ? -1 : 1 }
-                    slot.pointee.current = entry.b
+                // Later records were already undone, so the owner has the incarnation it had at the store.
+                let slot = slots.entries + i
+                if slot.pointee.current.isZero != entry.value.isZero {
+                    accounts[Int(slot.pointee.account)].storageCount += entry.value.isZero ? -1 : 1
                 }
+                slot.pointee.current = entry.value
             case .transient:
-                if let slot = transient.find(entry.account, 0, entry.a) { slot.pointee.current = entry.b }
+                transient.entries[i].current = entry.value
             case .warmAccount:
                 accounts[i].warmEpoch = 0
             case .warmSlot:
-                if let slot = slots.find(entry.account, accounts[i].incarnation, entry.a) { slot.pointee.epoch = 0 }
+                slots.entries[i].epoch = 0
             case .touch:
-                if entry.account != ripemdIndex { accounts[i].touchedEpoch = 0 }
+                if entry.index != ripemdIndex { accounts[i].touchedEpoch = 0 }
             case .account:
                 accounts[i] = accountUndo.removeLast()
             }
@@ -711,7 +811,7 @@ public final class State {
                 accounts[i].createdEpoch = 0
                 accounts[i].destructedEpoch = 0
             }
-            for i in 0...slots.mask { slots.entries[i].epoch = 0 }
+            slots.clearEpochs()
             transient.reset()
             epoch = 1
         }

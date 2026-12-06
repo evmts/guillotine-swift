@@ -71,9 +71,9 @@ extension State {
     /// The state root: the secure Merkle Patricia Trie over every existing account.
     public func stateRoot() -> UInt256 {
         var storage: [Int32: [(key: UInt256, value: [UInt8])]] = [:]
-        for position in 0...slots.mask {
+        for position in 1..<slots.count {
             let slot = slots.entries[position]
-            if slot.account < 0 || slot.current.isZero { continue }
+            if slot.current.isZero { continue }
             let account = accounts + Int(slot.account)
             if !account.pointee.exists || account.pointee.incarnation != slot.incarnation { continue }
             storage[slot.account, default: []].append((keccak256(slot.key.bigEndianBytes), RLP.scalar(slot.current)))
