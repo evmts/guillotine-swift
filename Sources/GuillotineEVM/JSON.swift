@@ -1,7 +1,8 @@
 import CEvmDeps
 
-/// A borrowed JSON value (yyjson). Valid while its `JSONDocument` is alive.
+/// A yyjson value that keeps its backing document alive.
 public struct JSON {
+    let owner: JSONDocument
     let value: OpaquePointer?
 
     public var exists: Bool { value != nil }
@@ -10,7 +11,7 @@ public struct JSON {
     public var count: Int { Int(cevm_json_len(value)) }
 
     public subscript(key: String) -> JSON {
-        JSON(value: cevm_json_get(value, key))
+        JSON(owner: owner, value: cevm_json_get(value, key))
     }
 
     public var string: String? {
@@ -34,7 +35,7 @@ public struct JSON {
         out.reserveCapacity(count)
         var at = cevm_json_first(value)
         for _ in 0..<count {
-            out.append(JSON(value: at))
+            out.append(JSON(owner: owner, value: at))
             at = cevm_json_next(at)
         }
         return out
@@ -48,7 +49,7 @@ public struct JSON {
         var key = cevm_json_first(value)
         for _ in 0..<count {
             let member = cevm_json_next(key)
-            out.append((JSON(value: key).string ?? "", JSON(value: member)))
+            out.append((JSON(owner: owner, value: key).string ?? "", JSON(owner: owner, value: member)))
             key = cevm_json_next(member)
         }
         return out
@@ -72,5 +73,5 @@ public final class JSONDocument {
         cevm_json_free(doc)
     }
 
-    public var root: JSON { JSON(value: cevm_json_root(doc)) }
+    public var root: JSON { JSON(owner: self, value: cevm_json_root(doc)) }
 }

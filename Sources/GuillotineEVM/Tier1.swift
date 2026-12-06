@@ -49,7 +49,7 @@ enum Op: UInt8 {
     case iszeroJumpi, eqJumpi, ltJumpi, gtJumpi
 
     /// DUPn ISZERO PUSH JUMPI and DUPn PUSH JUMPI: `b` is n; linked like the static jumps.
-    case dupIszeroJumpi, dupJumpi
+    case dupIszeroJumpi, dupJumpi, dupPairLtJumpi
     case dup2Mstore
     case swap1Sub, swap1Div
     /// PUSH SWAP1 SUB and PUSH SWAP1 DIV: the top word minus or divided by the immediate.
@@ -60,6 +60,8 @@ enum Op: UInt8 {
     case popN
     /// PUSH+MLOAD and PUSH+MSTORE with a constant offset.
     case mloadImm, mstoreImm
+    case dupSwapMul, dupSwapAdd, dup2PairAdd
+    case dupAddLoad, loadSar, sarImm
 }
 
 /// One 16-byte entry of the dispatch schedule.
@@ -79,6 +81,7 @@ struct DispatchItem {
 /// The schedule is built lazily, one unit of straight-line code at a time, the first time
 /// execution reaches it. Items live in arena chunks that never move, so jumps link by address.
 final class Schedule {
+    let fork: Fork
     private var chunks: [UnsafeMutablePointer<DispatchItem>] = []
     private var chunkUsed = 0
     private var chunkCapacity = 0
@@ -93,7 +96,8 @@ final class Schedule {
     /// Number of dispatch items compiled so far.
     private(set) var itemCount = 0
 
-    init() {
+    init(fork: Fork) {
+        self.fork = fork
         mask = 63
         keys = UnsafeMutablePointer<Int32>.allocate(capacity: 64)
         keys.initialize(repeating: -1, count: 64)
@@ -226,7 +230,7 @@ struct Emitter {
         let larger = Swift.max(capacity * 2, 256)
         let fresh = UnsafeMutablePointer<DispatchItem>.allocate(capacity: larger)
         if let old = items {
-            fresh.update(from: old, count: n)
+            UnsafeMutableRawPointer(fresh).copyMemory(from: old, byteCount: n * MemoryLayout<DispatchItem>.stride)
             old.deallocate()
         }
         items = fresh
@@ -252,7 +256,8 @@ struct Emitter {
         if blockItem >= 0 {
             let header = items.unsafelyUnwrapped + blockItem
             header.pointee.b = UInt32(truncatingIfNeeded: blockGas)
-            header.pointee.a = UInt16(truncatingIfNeeded: need)
+            // Oversized initcode can require more than UInt16.max stack words.
+            header.pointee.a = UInt16(min(need, Gas.stackLimit + 1))
             header.pointee.imm = UInt64(grow)
             blockItem = -1
         }
@@ -464,6 +469,14 @@ extension EVM {
             }
             let pushLen = opcode >= 0x60 && opcode <= 0x7F ? Int(opcode) - 0x5F : 0
 
+            if opcode == 0x51 && bytes[pc + 1] == 0x60 && bytes[pc + 3] == 0x1D && e.defined(0x1D) {
+                e.account(opcode)
+                e.account(0x60)
+                e.account(0x1D)
+                e.emit(.loadSar, imm: UInt64(bytes[pc + 2]))
+                pc += 4
+                continue
+            }
             // PUSH0..PUSH32 and PC: constant pushes, fused with the consumer when possible.
             if opcode == 0x5F || pushLen > 0 || opcode == 0x58 {
                 let value = opcode == 0x58 ? UInt256(UInt64(pc)) : (opcode == 0x5F ? UInt256.zero : pushValue(pc, pushLen))
@@ -512,6 +525,7 @@ extension EVM {
                 case 0x17: fused = small ? .orImm : .orBig
                 case 0x18: fused = small ? .xorImm : .xorBig
                 case 0x1B: fused = small && value.w0 < 256 && e.defined(follower) ? .shlImm : nil
+                case 0x1D: fused = small && value.w0 < 256 && e.defined(follower) ? .sarImm : nil
                 case 0x1C: fused = small && value.w0 < 256 && e.defined(follower) ? .shrImm : nil
                 case 0x51: fused = small && value.w0 < 0x1_0000_0000 ? .mloadImm : nil
                 case 0x52: fused = small && value.w0 < 0x1_0000_0000 ? .mstoreImm : nil
@@ -547,7 +561,7 @@ extension EVM {
                         let after = bytes[next + 1 + secondLength]
                         let consumed = after == 0x56 || after == 0x57 || after == 0x01 || after == 0x02 || after == 0x03
                             || after == 0x04 || after == 0x16 || after == 0x17 || after == 0x18 || after == 0x1B
-                            || after == 0x1C || after == 0x51 || after == 0x52 || after == 0x90
+                            || after == 0x1C || after == 0x1D || after == 0x51 || after == 0x52 || after == 0x90
                             || (after >= 0x5F && after <= 0x63)
                         if !consumed {
                             let second = follower == 0x5F ? UInt256.zero : pushValue(next, secondLength)
@@ -584,6 +598,51 @@ extension EVM {
             if opcode >= 0x80 && opcode <= 0x8F {
                 let index = Int(opcode) - 0x7F
                 let follower = bytes[pc + 1]
+                if follower >= 0x80 && follower <= 0x8F && bytes[pc + 2] == 0x10,
+                   let branch = branchTarget(pc + 3) {
+                    e.account(opcode)
+                    e.account(follower)
+                    e.account(0x10)
+                    e.account(bytes[pc + 3])
+                    e.account(0x57)
+                    // a is reserved for linking. The second DUP sees one extra word.
+                    e.emit(.dupPairLtJumpi, b: index | ((Int(follower) - 0x80) << 8), imm: branch.target)
+                    e.closeBlock()
+                    e.emit(.fall, imm: UInt64(pc + 5 + branch.length))
+                    done = true
+                    break unit
+                }
+                if index == 1 && follower == 0x91 && (bytes[pc + 2] == 0x02 || bytes[pc + 2] == 0x01) {
+                    e.account(opcode)
+                    e.account(follower)
+                    e.account(bytes[pc + 2])
+                    e.emit(bytes[pc + 2] == 0x02 ? .dupSwapMul : .dupSwapAdd)
+                    pc += 3
+                    continue
+                }
+                if index == 2 && follower == 0x81 && bytes[pc + 2] == 0x01 {
+                    e.account(opcode)
+                    e.account(follower)
+                    e.account(0x01)
+                    e.emit(.dup2PairAdd)
+                    pc += 3
+                    continue
+                }
+                if follower == 0x01 && bytes[pc + 2] == 0x51 {
+                    e.account(opcode)
+                    e.account(follower)
+                    e.account(0x51)
+                    if bytes[pc + 3] == 0x60 && bytes[pc + 5] == 0x1D && e.defined(0x1D) {
+                        e.account(0x60)
+                        e.account(0x1D)
+                        e.emit(.loadSar, a: index, imm: UInt64(bytes[pc + 4]))
+                        pc += 6
+                    } else {
+                        e.emit(.dupAddLoad, a: index)
+                        pc += 3
+                    }
+                    continue
+                }
                 if index == 2 && follower == 0x52 {
                     e.account(opcode)
                     e.account(follower)
@@ -749,7 +808,8 @@ extension EVM {
             base = schedule.allocate(n)
             stub?.pointee = DispatchItem(op: .goto, a: 0, b: 0, imm: UInt64(UInt(bitPattern: base)))
         }
-        base.update(from: e.items.unsafelyUnwrapped, count: n)
+        // Wide literals are raw bytes, potentially invalid as enum tags.
+        UnsafeMutableRawPointer(base).copyMemory(from: e.items.unsafelyUnwrapped, byteCount: n * MemoryLayout<DispatchItem>.stride)
         schedule.insert(start, base)
         if marks > 0 {
             for mark in scratchMarks { schedule.insert(Int(mark.0), base + Int(mark.1)) }
@@ -829,10 +889,10 @@ extension EVM {
     /// Switches a frame to Tier 1, entering at offset 0 or at a validated JUMPDEST.
     func attachSchedule(_ f: UnsafeMutablePointer<Frame>, _ code: Code, at pc: Int) {
         let schedule: Schedule
-        if let existing = code.schedule {
+        if let existing = code.schedule, existing.fork == fork {
             schedule = existing
         } else {
-            schedule = Schedule()
+            schedule = Schedule(fork: fork)
             code.schedule = schedule
         }
         f.pointee.schedule = Unmanaged.passRetained(schedule)
@@ -1212,7 +1272,7 @@ extension EVM {
                 case .pushBig:
                     sp[-1] = top
                     sp += 1
-                    top = UnsafeRawPointer(ip + 1).load(as: UInt256.self)
+                    top = UnsafeRawPointer(ip + 1).loadUnaligned(as: UInt256.self)
                     ip += 2
                 case .push2:
                     sp[-1] = top
@@ -1362,7 +1422,7 @@ extension EVM {
                 case .subTopImm:
                     top = top &- UInt256(item.imm)
                 case .mulImm:
-                    top = UInt256(item.imm) &* top
+                    top = top.multiplied(byWord: item.imm)
                 case .divImm:
                     top = UInt256(item.imm) / top
                 case .divTopImm:
@@ -1378,25 +1438,25 @@ extension EVM {
                 case .shrImm:
                     top = top.shiftedRight(Int(truncatingIfNeeded: item.imm))
                 case .addBig:
-                    top = top &+ UnsafeRawPointer(ip + 1).load(as: UInt256.self)
+                    top = top &+ UnsafeRawPointer(ip + 1).loadUnaligned(as: UInt256.self)
                     ip += 2
                 case .subBig:
-                    top = UnsafeRawPointer(ip + 1).load(as: UInt256.self) &- top
+                    top = UnsafeRawPointer(ip + 1).loadUnaligned(as: UInt256.self) &- top
                     ip += 2
                 case .mulBig:
-                    top = UnsafeRawPointer(ip + 1).load(as: UInt256.self) &* top
+                    top = UnsafeRawPointer(ip + 1).loadUnaligned(as: UInt256.self) &* top
                     ip += 2
                 case .divBig:
-                    top = UnsafeRawPointer(ip + 1).load(as: UInt256.self) / top
+                    top = UnsafeRawPointer(ip + 1).loadUnaligned(as: UInt256.self) / top
                     ip += 2
                 case .andBig:
-                    top = top & UnsafeRawPointer(ip + 1).load(as: UInt256.self)
+                    top = top & UnsafeRawPointer(ip + 1).loadUnaligned(as: UInt256.self)
                     ip += 2
                 case .orBig:
-                    top = top | UnsafeRawPointer(ip + 1).load(as: UInt256.self)
+                    top = top | UnsafeRawPointer(ip + 1).loadUnaligned(as: UInt256.self)
                     ip += 2
                 case .xorBig:
-                    top = top ^ UnsafeRawPointer(ip + 1).load(as: UInt256.self)
+                    top = top ^ UnsafeRawPointer(ip + 1).loadUnaligned(as: UInt256.self)
                     ip += 2
                 case .andMask160:
                     top.w2 &= 0xFFFF_FFFF
@@ -1478,10 +1538,29 @@ extension EVM {
                         ip = UnsafeMutablePointer<DispatchItem>(bitPattern: target).unsafelyUnwrapped
                         break inner
                     }
+                case .dupPairLtJumpi:
+                    let first = Int(item.b & 255)
+                    let second = Int(item.b >> 8)
+                    let rhs = first == 1 ? top : sp[-first]
+                    // DUP1 of the first duplicate compares it to itself.
+                    if second != 0 && (second == 1 ? top : sp[-second]) < rhs {
+                        var target = UInt(truncatingIfNeeded: item.imm)
+                        if item.a == 0 {
+                            target = linkJump(f, ip)
+                            if target <= 1 {
+                                if target == 0 { return halt1(f) }
+                                sp[-1] = top
+                                f.pointee.sp = sp
+                                f.pointee.gas = gas
+                                return .demote
+                            }
+                        }
+                        ip = UnsafeMutablePointer<DispatchItem>(bitPattern: target).unsafelyUnwrapped
+                        break inner
+                    }
                 case .dupIszeroJumpi:
                     // DUPn ISZERO PUSH JUMPI: branch on a stack word without consuming it.
-                    sp[-1] = top
-                    if sp[-Int(item.b)].isZero {
+                    if (item.b == 1 ? top : sp[-Int(item.b)]).isZero {
                         var target = UInt(truncatingIfNeeded: item.imm)
                         if item.a == 0 {
                             target = linkJump(f, ip)
@@ -1498,8 +1577,7 @@ extension EVM {
                     }
                 case .dupJumpi:
                     // DUPn PUSH JUMPI.
-                    sp[-1] = top
-                    if !sp[-Int(item.b)].isZero {
+                    if !(item.b == 1 ? top : sp[-Int(item.b)]).isZero {
                         var target = UInt(truncatingIfNeeded: item.imm)
                         if item.a == 0 {
                             target = linkJump(f, ip)
@@ -1515,6 +1593,40 @@ extension EVM {
                         break inner
                     }
 
+                case .dupSwapMul:
+                    // [a, b] -> [b, b, a] -> [b, a * b]
+                    let a = sp[-2]
+                    sp[-2] = top
+                    top = a &* top
+                case .dupSwapAdd:
+                    let a = sp[-2]
+                    sp[-2] = top
+                    top = a &+ top
+                case .dup2PairAdd:
+                    // [a, b] -> [a, b, a + b], with a transient peak of four.
+                    sp[-1] = top
+                    top = top &+ sp[-2]
+                    sp += 1
+                case .dupAddLoad:
+                    let offset = top &+ (item.a == 1 ? top : sp[-Int(item.a)])
+                    gas = expandMemory(f, offset, fixed: 32, gas)
+                    if gas < 0 { return halt1(f) }
+                    top = UInt256(bigEndian: UnsafeRawPointer(f.pointee.mem.unsafelyUnwrapped + Int(offset.w0)))
+                case .loadSar:
+                    if item.a != 0 { top = top &+ (item.a == 1 ? top : sp[-Int(item.a)]) }
+                    gas = expandMemory(f, top, fixed: 32, gas)
+                    if gas < 0 { return halt1(f) }
+                    let ptr = UnsafeRawPointer(f.pointee.mem.unsafelyUnwrapped + Int(top.w0))
+                    if item.imm >= 192 {
+                        // Only the most significant limb survives. Charge the full MLOAD above.
+                        let high = Int64(bitPattern: ptr.loadUnaligned(as: UInt64.self).byteSwapped)
+                        let fill = UInt64(bitPattern: high >> 63)
+                        top = UInt256(UInt64(bitPattern: high &>> (item.imm &- 192)), fill, fill, fill)
+                    } else {
+                        top = UInt256(bigEndian: ptr).sar(UInt256(item.imm))
+                    }
+                case .sarImm:
+                    top = top.sar(UInt256(item.imm))
                 case .dup2Mstore:
                     // DUP2 MSTORE: store the top word at the offset below it; the offset stays.
                     let offset = sp[-2]

@@ -300,7 +300,7 @@ final class EVMTests: XCTestCase {
         let evm = EVM(fork: .osaka)
         // PUSH1 4; JUMP; INVALID; JUMPDEST; PUSH1 1; PUSH1 2; ADD; ISZERO; PUSH1 4; JUMPI; STOP
         let code = Code(hexToBytes("600456fe5b600160020115600457" + "00")!)
-        let schedule = Schedule()
+        let schedule = Schedule(fork: evm.fork)
         // The entry run stops at the first terminator: one block holding the fused PUSH+JUMP.
         let entry = evm.compile(code, schedule, from: 0)
         XCTAssertEqual(schedule.itemCount, 2)
@@ -416,5 +416,82 @@ final class TrieTests: XCTestCase {
         XCTAssertEqual(state.stateRoot(), plain)
         state.setStorage(target, UInt256(1), UInt256(2))
         XCTAssertNotEqual(state.stateRoot(), plain)
+    }
+}
+
+extension EVMTests {
+    func testOversizedStackRequirementCannotWrap() {
+        XCTAssertFalse(execute(String(repeating: "50", count: 65536), fork: .paris, tier: .fused).result.success)
+    }
+
+    func testScheduleCannotCrossForks() {
+        let state = State()
+        state.setAccount(sender, balance: .one, nonce: 0, code: [])
+        state.setAccount(target, balance: .zero, nonce: 1, code: [0x5f, 0])
+        var tx = Transaction()
+        tx.sender = sender
+        tx.to = target
+        tx.gasLimit = 50000
+        for fork in [Fork.shanghai, .paris, .osaka] {
+            let evm = EVM(fork: fork, state: state)
+            evm.tierPolicy = .fused
+            evm.block.gasLimit = tx.gasLimit
+            XCTAssertEqual(evm.simulate(tx).success, fork >= .shanghai)
+        }
+    }
+
+    func testEpochWrapClearsTags() {
+        let state = State()
+        let i = state.accountIndex(target)
+        _ = state.warm(i)
+        state.tstore(i, .one, .one)
+        _ = state.sstore(i, .one, .one)
+        state.epoch = .max
+        state.beginTransaction()
+        XCTAssertFalse(state.isWarm(i))
+        XCTAssertEqual(state.tload(i, .one), .zero)
+        let (value, cold) = state.sload(i, .one)
+        XCTAssertTrue(cold)
+        XCTAssertEqual(value, .one)
+    }
+
+    func testEscapedJSONAndMalformedRLP() {
+        let child = JSONDocument(Array(#"{"a":[42]}"#.utf8))!.root["a"].array[0]
+        XCTAssertEqual(child.uint64, 42)
+        XCTAssertNil(RLP.decode([0xbf, 0x7f] + Array(repeating: 0xff, count: 7), at: 0))
+        XCTAssertNil(RLP.decode([0], at: -1))
+    }
+}
+
+extension EVMTests {
+    func testFusionsMatchRawExecution() {
+        func compare(_ body: String, fork: Fork = .osaka) {
+            let raw = execute(body, fork: fork, tier: .baseline)
+            let fused = execute(body, fork: fork, tier: .fused)
+            XCTAssertEqual(fused.result.success, raw.result.success, body)
+            XCTAssertEqual(fused.result.gasUsed, raw.result.gasUsed, body)
+            XCTAssertEqual(fused.output, raw.output, body)
+        }
+        // Return both remaining words to expose incorrect stack shuffles.
+        for op in ["809102", "809101", "81810150"] {
+            compare("60036007" + op + "5f5260205260405ff3")
+        }
+        for first in ["80", "81"] {
+            for second in ["80", "81", "82"] {
+                compare("60036007" + first + second + "10600d576000005b600160005260206000f3")
+            }
+        }
+        for shift in ["00", "3f", "40", "bf", "c0", "f8", "ff"] {
+            for high in ["7f", "80"] {
+                let store = "7f" + high + String(repeating: "a5", count: 31) + "600352"
+                for address in ["60038050", "600160028101", "60008001"] {
+                    compare(returning(store + address + "5160" + shift + "1d"))
+                }
+            }
+        }
+        compare("600080505160ff1d00", fork: .byzantium)
+        compare("6001809102")
+        compare(String(repeating: "5f", count: 1023) + "81810100")
+        compare("7f" + String(repeating: "ff", count: 32) + "8018015100")
     }
 }

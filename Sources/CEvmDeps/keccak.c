@@ -45,6 +45,15 @@ static inline void keccakf(uint64_t s[25]) {
 void cevm_keccak256(const uint8_t *in, size_t len, uint8_t out[32]) {
     uint64_t s[25];
     memset(s, 0, sizeof s);
+    // For a single rate block, absorb directly into the zeroed state.
+    if (len < 136) {
+        if (len) memcpy(s, in, len);
+        ((uint8_t *)s)[len] = 0x01;
+        ((uint8_t *)s)[135] |= 0x80;
+        keccakf(s);
+        memcpy(out, s, 32);
+        return;
+    }
     while (len >= 136) {
         for (int i = 0; i < 17; i++) {
             uint64_t w;

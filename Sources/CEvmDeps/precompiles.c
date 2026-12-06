@@ -860,7 +860,7 @@ static void kzg_init(void)
     ok = ok && read_hex_token(f, g2, sizeof(g2)); // [tau]G2
     fclose(f);
     blst_p2_affine a;
-    if (ok && blst_p2_uncompress(&a, g2) == BLST_SUCCESS && blst_p2_affine_in_g2(&a)) {
+    if (ok && blst_p2_uncompress(&a, g2) == BLST_SUCCESS && !blst_p2_affine_is_inf(&a) && blst_p2_affine_in_g2(&a)) {
         blst_p2_from_affine(&g_kzg_tau_g2, &a);
         g_kzg_ready = 1;
     } else {
@@ -978,26 +978,40 @@ typedef struct {
     BN_CTX *ctx;
 } p256_tls;
 
-static _Thread_local p256_tls t_p256;
+static pthread_key_t p256_key;
+static pthread_once_t p256_key_once = PTHREAD_ONCE_INIT;
+static int p256_key_ready;
+
+static void p256_destroy(void *ptr)
+{
+    p256_tls *t = ptr;
+    EC_POINT_free(t->q);
+    EC_POINT_free(t->r);
+    BN_CTX_free(t->ctx);
+    free(t);
+}
+
+static void p256_make_key(void)
+{
+    p256_key_ready = pthread_key_create(&p256_key, p256_destroy) == 0;
+}
 
 static p256_tls *p256_state(void)
 {
     pthread_once(&g_p256_once, p256_init);
     if (g_p256 == NULL) return NULL;
-    p256_tls *t = &t_p256;
-    if (t->ctx == NULL) {
-        EC_POINT *q = EC_POINT_new(g_p256);
-        EC_POINT *r = EC_POINT_new(g_p256);
-        BN_CTX *ctx = BN_CTX_new();
-        if (q == NULL || r == NULL || ctx == NULL) {
-            EC_POINT_free(q);
-            EC_POINT_free(r);
-            BN_CTX_free(ctx);
-            return NULL;
-        }
-        t->q = q;
-        t->r = r;
-        t->ctx = ctx;
+    pthread_once(&p256_key_once, p256_make_key);
+    if (!p256_key_ready) return NULL;
+    p256_tls *t = pthread_getspecific(p256_key);
+    if (t != NULL) return t;
+    t = calloc(1, sizeof(*t));
+    if (t == NULL) return NULL;
+    t->q = EC_POINT_new(g_p256);
+    t->r = EC_POINT_new(g_p256);
+    t->ctx = BN_CTX_new();
+    if (!t->q || !t->r || !t->ctx || pthread_setspecific(p256_key, t) != 0) {
+        p256_destroy(t);
+        return NULL;
     }
     return t;
 }

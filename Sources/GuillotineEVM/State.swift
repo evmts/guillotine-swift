@@ -200,7 +200,9 @@ struct SlotTable {
 
     @inline(__always)
     private func position(_ account: Int32, _ incarnation: UInt32, _ key: UInt256) -> Int {
-        let h = key.mixed ^ (UInt64(UInt32(bitPattern: account)) &* 0xD6E8_FEB8_6659_FD93) ^ (UInt64(incarnation) &* 0xC2B2_AE3D_27D4_EB4F)
+        // Small integer keys need only one multiplicative mix before folding.
+        let hash = key.fitsUInt64 ? key.w0 &* 0x9E37_79B9_7F4A_7C15 : key.mixed
+        let h = hash ^ (UInt64(UInt32(bitPattern: account)) &* 0xD6E8_FEB8_6659_FD93) ^ (UInt64(incarnation) &* 0xC2B2_AE3D_27D4_EB4F)
         return Int(truncatingIfNeeded: h ^ (h >> 29)) & mask
     }
 
@@ -636,6 +638,18 @@ public final class State {
     /// Starts a transaction: everything warm, touched, created or transient is forgotten.
     func beginTransaction() {
         epoch &+= 1
+        if epoch == 0 {
+            // Zero is the cold sentinel. Clear all tags before reusing epoch one.
+            for i in 0..<accountCount {
+                accounts[i].warmEpoch = 0
+                accounts[i].touchedEpoch = 0
+                accounts[i].createdEpoch = 0
+                accounts[i].destructedEpoch = 0
+            }
+            for i in 0...slots.mask { slots.entries[i].epoch = 0 }
+            transient.reset()
+            epoch = 1
+        }
         journalCount = 0
         if !codeUndo.isEmpty { codeUndo.removeAll(keepingCapacity: true) }
         if !accountUndo.isEmpty { accountUndo.removeAll(keepingCapacity: true) }

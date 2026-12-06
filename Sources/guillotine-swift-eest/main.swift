@@ -250,7 +250,7 @@ func runCase(_ test: TestCase, forkName: String, fork: Fork, post: JSON, options
     let dataList = t["data"].array
     let gasList = t["gasLimit"].array
     let valueList = t["value"].array
-    guard Int(di) < dataList.count, Int(gi) < gasList.count, Int(vi) < valueList.count else {
+    guard di < UInt64(dataList.count), gi < UInt64(gasList.count), vi < UInt64(valueList.count) else {
         throw FixtureError(message: "index out of range")
     }
 
@@ -314,10 +314,11 @@ func runCase(_ test: TestCase, forkName: String, fork: Fork, post: JSON, options
     }
 
     let expected = post["expectException"].string
+    if post["expectException"].exists && expected == nil { return .fail("malformed expectException") }
     if let expected {
         guard let error = result.error else { return .fail("expected \(expected), transaction was accepted") }
-        let names = expected.split(separator: "|").map { $0.replacingOccurrences(of: "TransactionException.", with: "") }
-        if !names.contains(error.rawValue) { return .fail("expected \(expected), got \(error.rawValue)") }
+        let names = expected.split(separator: "|").map { $0.trimmingPrefix("TransactionException.") }
+        if !names.contains(Substring(error.rawValue)) { return .fail("expected \(expected), got \(error.rawValue)") }
     } else if let error = result.error {
         return .fail("unexpected rejection \(error.rawValue)")
     }
@@ -406,7 +407,11 @@ func runFile(_ path: String, options: Options, shared: Shared) {
         let timestamp = optionalWord(body["env"]["currentTimestamp"])?.w0 ?? 0
         for (forkName, entries) in posts {
             guard let fork = resolveFork(forkName, timestamp: timestamp) else {
-                skipped += entries.count
+                if forkName == "Amsterdam" {
+                    skipped += entries.count
+                } else {
+                    record(forkName, name, .fail("unrecognized fork \(forkName)"))
+                }
                 continue
             }
             for (index, post) in entries.array.enumerated() {
@@ -430,12 +435,12 @@ func collectFiles(_ dir: String) -> [String] {
     return files.sorted()
 }
 
-func main() -> Never {
+func runSuite() -> Int32 {
     let options = parseOptions()
     let files = collectFiles(options.dir)
     if files.isEmpty {
         FileHandle.standardError.write(Data("no .json fixtures under \(options.dir)\n".utf8))
-        exit(2)
+        return 2
     }
     let shared = Shared(files: files)
     let started = Date()
@@ -462,7 +467,8 @@ func main() -> Never {
     }
     print("files=\(files.count) skipped_unsupported_forks=\(shared.skipped) tier=\(options.tier) threads=\(options.threads) seconds=\(String(format: "%.1f", elapsed))")
     print("EEST SUMMARY: passed=\(shared.passed) failed=\(shared.failed) total=\(shared.passed + shared.failed)")
-    exit(shared.failed == 0 ? 0 : 1)
+    return shared.failed == 0 ? 0 : 1
 }
 
-main()
+// Leave the worker scope and release the dispatch group before process exit.
+exit(runSuite())

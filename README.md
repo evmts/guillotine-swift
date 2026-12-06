@@ -5,10 +5,10 @@ An Ethereum Virtual Machine interpreter in Swift 6, built on the architecture of
 | | |
 |---|---|
 | Consensus | 66,652 / 66,652 EEST `tests@v21.0.3` state tests, Frontier to Osaka |
-| Parity | 45 / 45 cross-EVM workloads match Zig Guillotine on success, gas used and output bytes |
-| Speed | 0.91x the time of Zig Guillotine warm, 1.02x cold (geomean of 45 workloads, Linux x86_64) |
+| Parity | 90 / 90 workload and mode pairs match Zig on success, gas and output in each of 3 rounds |
+| Speed | Cloudflare Swift/Zig time before → after, warm 0.948× → 0.943× and cold 1.040× → 1.002× (median of 3 round geomeans) |
 
-Measurements and method: [BENCHMARKS.md](BENCHMARKS.md).
+The warm change was within run-to-run variation. Cold improved in all three rounds. See [benchmarks and methodology](BENCHMARKS.md) and the [performance and safety review](PERF_REVIEW.md).
 
 ## Architecture
 
@@ -40,11 +40,11 @@ Measurements and method: [BENCHMARKS.md](BENCHMARKS.md).
 - gas and stack bounds are checked once per basic block;
 - `PUSH`+`JUMP`/`JUMPI` resolve to the address of the target block on their first taken execution;
 - superinstructions fuse `PUSH`+`ADD/SUB/MUL/DIV/AND/OR/XOR/SHL/SHR`, `PUSH`+`MLOAD/MSTORE`, `ISZERO/EQ/LT/GT`+`PUSH`+`JUMPI`, `DUPn`+`ISZERO`+`PUSH`+`JUMPI`, `DUPn`+op, `SWAP1`+op, `PUSH`+`SWAP1`+`SUB/DIV`, `DUP2`+`MSTORE`, `SWAPn`+`POP`, `DUP`+`DUP`, `SWAP`+`SWAP`, `PUSH`+`PUSH`, the 160-bit address mask, and runs of `POP`;
-- the top stack word lives in registers.
+- indexed loads, signed shifts, paired DUP comparisons, and DUP1/SWAP2 arithmetic have dedicated handlers. The loop caches the top word in a local variable.
 
-**Adaptive policy.** Code starts on Tier 0. A frame moves to Tier 1 mid-run after 64 backward jumps (on-stack replacement), and a contract starts on Tier 1 after 64 frames. A frame promoted for a loop returns to Tier 0 when it reaches a block that has not been seen before, so cold code is not compiled.
+**Adaptive policy.** Code starts on Tier 0. A frame moves to Tier 1 mid-run on the 65th backward jump (on-stack replacement), and a contract starts on Tier 1 after 65 baseline frame entries with the default settings. A frame promoted for a loop returns to Tier 0 when it reaches a block that has not been seen before, so cold code is not compiled.
 
-**Hot path.** The interpreter loops read and write a plain-data `Frame` through a raw pointer: no heap allocation, no existential dispatch and no reference counting inside the loop. `UInt256` is a `@frozen` struct of four 64-bit limbs. Stacks and memory are per-depth slabs that are reused across calls.
+**Hot path.** The interpreter loops access a plain-data `Frame` through a raw pointer. Arithmetic handlers operate on values. Compilation, host calls, memory growth and crypto can allocate or perform reference counting. `UInt256` is a `@frozen` struct of four 64-bit limbs. Stacks and memory are per-depth slabs that are reused across calls.
 
 **State.** Accounts and storage slots live in open-addressing tables. Every change appends to a flat undo log. Warm addresses, warm slots, touched accounts and transient storage carry a transaction epoch, so starting a transaction resets them by incrementing a counter.
 
@@ -69,6 +69,12 @@ Builds, tests and benchmarks run in Cloudflare Containers. The C target links pr
 ./scripts/cf_run.sh "swift build -c release && swift test"
 ```
 
+To run all three EEST modes and three interleaved benchmark rounds after the unit tests, use a fresh container.
+
+```sh
+NEED_EEST=1 NEED_BENCH=1 ./scripts/cf_run.sh "bash scripts/verify.sh"
+```
+
 ## Run the state tests
 
 ```sh
@@ -84,7 +90,7 @@ NEED_EEST=1 ./scripts/cf_run.sh "swift build -c release && .build/release/guillo
 | `--tier baseline\|fused\|adaptive` | Interpreter tier policy (default `adaptive`) |
 | `--show-failures N` | Failures to print (default 40) |
 
-The runner checks the post-state root, the logs hash and the expected transaction exception of every case. It exits nonzero when any case fails.
+The runner checks the post-state root, logs hash and expected transaction exception of every supported case. It uses the fixture sender and checks signature fields without independently recovering that sender. It counts Amsterdam separately and fails on unrecognized forks.
 
 ## Run a benchmark
 
@@ -99,7 +105,7 @@ It prints one JSON line:
 {"status":"ok","engine":"guillotine-swift","mode":"warm","workload":"counter","hardfork":"OSAKA","success":true,"gas_used":43363,"output_hex":"0x","median_ns":311.00,"mean_ns":318.42,"p95_ns":350.00,"samples":200,...}
 ```
 
-`--mode warm` reuses one EVM, so analysis caches stay warm. `--mode cold` drops every cached analysis before each sample and times a fresh EVM. Every sample must reproduce the first run's success flag, gas used and output bytes, or the run reports `"status":"failed"`. `--engine guillotine-swift-baseline` and `--engine guillotine-swift-fused` pin the tier.
+`--mode warm` reuses one EVM, so analysis caches stay warm. `--mode cold` drops every cached analysis before each sample and times a fresh EVM. Both modes reuse the in-memory database, execute the transaction and roll back writes inside the timer. Cold includes machine initialization and excludes teardown. Every sample must reproduce the first run's success flag, gas used and output bytes, or the run reports `"status":"failed"`. `--engine guillotine-swift-baseline` and `--engine guillotine-swift-fused` pin the tier.
 
 ## Use the library
 

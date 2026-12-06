@@ -61,14 +61,14 @@ public enum RLP {
 
     /// Decodes the item that starts at `start`. Returns nil when the encoding is truncated.
     public static func decode(_ data: [UInt8], at start: Int) -> Item? {
-        guard start < data.count else { return nil }
+        guard start >= 0, start < data.count else { return nil }
         let first = data[start]
         func long(_ lengthBytes: Int, _ isList: Bool) -> Item? {
             guard start + 1 + lengthBytes <= data.count, lengthBytes <= 8 else { return nil }
             var length = 0
             for i in 0..<lengthBytes { length = length << 8 | Int(data[start + 1 + i]) }
             let from = start + 1 + lengthBytes
-            guard length >= 0, from + length <= data.count else { return nil }
+            guard length >= 0, length <= data.count - from else { return nil }
             return Item(isList: isList, payload: from..<(from + length), end: from + length)
         }
         func short(_ length: Int, _ isList: Bool) -> Item? {

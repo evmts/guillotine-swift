@@ -107,7 +107,7 @@ func jsonEscape(_ s: String) -> String {
     return out
 }
 
-func main() -> Never {
+func main() {
     let options = parseOptions()
     guard let data = FileManager.default.contents(atPath: options.workload), let document = JSONDocument([UInt8](data)) else {
         die("cannot read or parse \(options.workload)")
@@ -252,7 +252,6 @@ func main() -> Never {
     line += ",\"p25_ns\":\(f2(p25)),\"p75_ns\":\(f2(p75)),\"iqr_ns\":\(f2(p75 - p25)),\"mgas_per_sec\":\(f2(mgas))"
     line += ",\"samples_ns\":[\(samples.map(String.init).joined(separator: ","))]}"
     print(line)
-    exit(0)
 }
 
 main()

@@ -438,3 +438,28 @@ final class Counter: @unchecked Sendable {
     func increment() { lock.lock(); count += 1; lock.unlock() }
     var value: Int { lock.lock(); defer { lock.unlock() }; return count }
 }
+
+extension PointEvaluationTests {
+    func testCanonicalBoundariesAndMalformedPoints() {
+        let infinity: [UInt8] = [0xc0] + Array(repeating: 0, count: 47)
+        let modulus = bytes("73eda753299d7d483339d80809a1d80553bda402fffe5bfeffffffff00000001")
+        var last = modulus
+        last[31] -= 1
+        func input(_ z: [UInt8], _ y: [UInt8], _ c: [UInt8], _ proof: [UInt8]) -> [UInt8] {
+            var hash = sha256(c)
+            hash[0] = 1
+            return hash + z + y + c + proof
+        }
+        let valid = input(last, word(0), infinity, infinity)
+        XCTAssertTrue(call(10, Fork.cancun, valid, gas: 50000).ok)
+        XCTAssertFalse(call(10, Fork.cancun, valid, gas: 49999).ok)
+        XCTAssertFalse(call(10, Fork.cancun, input(modulus, word(0), infinity, infinity)).ok)
+        XCTAssertFalse(call(10, Fork.cancun, input(word(0), modulus, infinity, infinity)).ok)
+        for prefix: UInt8 in [0, 0x80, 0xe0] {
+            var invalid = infinity
+            invalid[0] = prefix
+            XCTAssertFalse(call(10, Fork.cancun, input(word(0), word(0), invalid, infinity)).ok)
+            XCTAssertFalse(call(10, Fork.cancun, input(word(0), word(0), infinity, invalid)).ok)
+        }
+    }
+}

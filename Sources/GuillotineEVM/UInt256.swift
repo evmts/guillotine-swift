@@ -375,8 +375,19 @@ public struct UInt256: Equatable, Hashable, Sendable {
         return mulSlow(a, b)
     }
 
+    /// A single row of the truncated product when one factor is a machine word.
+    @inline(__always)
+    func multiplied(byWord b: UInt64) -> UInt256 {
+        let (r0, c0) = Self.mac(0, w0, b, 0)
+        let (r1, c1) = Self.mac(0, w1, b, c0)
+        let (r2, c2) = Self.mac(0, w2, b, c1)
+        return UInt256(r0, r1, r2, w3 &* b &+ c2)
+    }
+
     @inline(never)
     static func mulSlow(_ a: UInt256, _ b: UInt256) -> UInt256 {
+        if a.fitsUInt64 { return b.multiplied(byWord: a.w0) }
+        if b.fitsUInt64 { return a.multiplied(byWord: b.w0) }
         var c: UInt64
         var r0: UInt64, r1: UInt64, r2: UInt64, r3: UInt64
         (r0, c) = mac(0, a.w0, b.w0, 0)
@@ -499,10 +510,10 @@ public struct UInt256: Equatable, Hashable, Sendable {
             words[0] = a
             words[1] = b
             words[2] = m
-            return UnsafeMutableRawPointer(words).withMemoryRebound(to: UInt64.self, capacity: 16) { limbs in
+            UnsafeMutableRawPointer(words).withMemoryRebound(to: UInt64.self, capacity: 16) { limbs in
                 cevm_mulmod256(limbs, limbs + 4, limbs + 8, limbs + 12)
-                return words[3]
             }
+            return words[3]
         }
     }
 
