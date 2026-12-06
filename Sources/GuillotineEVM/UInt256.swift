@@ -388,19 +388,20 @@ public struct UInt256: Equatable, Hashable, Sendable {
     static func mulSlow(_ a: UInt256, _ b: UInt256) -> UInt256 {
         if a.fitsUInt64 { return b.multiplied(byWord: a.w0) }
         if b.fitsUInt64 { return a.multiplied(byWord: b.w0) }
-        var c: UInt64
-        var r0: UInt64, r1: UInt64, r2: UInt64, r3: UInt64
-        (r0, c) = mac(0, a.w0, b.w0, 0)
-        (r1, c) = mac(0, a.w0, b.w1, c)
-        (r2, c) = mac(0, a.w0, b.w2, c)
-        r3 = a.w0 &* b.w3 &+ c
-        (r1, c) = mac(r1, a.w1, b.w0, 0)
-        (r2, c) = mac(r2, a.w1, b.w1, c)
-        r3 = r3 &+ a.w1 &* b.w2 &+ c
-        (r2, c) = mac(r2, a.w2, b.w0, 0)
-        r3 = r3 &+ a.w2 &* b.w1 &+ c
-        r3 = r3 &+ a.w3 &* b.w0
-        return UInt256(r0, r1, r2, r3)
+        // Column-wise (product-scanning) schoolbook product truncated to 256 bits: six full
+        // and four low products, each column summed in 128 bits.
+        let p00 = a.w0.multipliedFullWidth(by: b.w0)
+        let p01 = a.w0.multipliedFullWidth(by: b.w1)
+        let p10 = a.w1.multipliedFullWidth(by: b.w0)
+        let p02 = a.w0.multipliedFullWidth(by: b.w2)
+        let p11 = a.w1.multipliedFullWidth(by: b.w1)
+        let p20 = a.w2.multipliedFullWidth(by: b.w0)
+        let c1 = UInt128(p00.high) &+ UInt128(p01.low) &+ UInt128(p10.low)
+        let c2 = (c1 >> 64) &+ UInt128(p01.high) &+ UInt128(p10.high)
+            &+ UInt128(p02.low) &+ UInt128(p11.low) &+ UInt128(p20.low)
+        let r3 = UInt64(truncatingIfNeeded: c2 >> 64) &+ p02.high &+ p11.high &+ p20.high
+            &+ a.w0 &* b.w3 &+ a.w1 &* b.w2 &+ a.w2 &* b.w1 &+ a.w3 &* b.w0
+        return UInt256(p00.low, UInt64(truncatingIfNeeded: c1), UInt64(truncatingIfNeeded: c2), r3)
     }
 
     // MARK: Division
@@ -449,6 +450,34 @@ public struct UInt256: Equatable, Hashable, Sendable {
             }
         }
         return (quotient, remainder)
+    }
+
+    /// Quotient and remainder by a divisor prepared once by `LimbDivisor`: one multiply-based
+    /// step per significant limb and no hardware division.
+    @inline(__always)
+    func quotientAndRemainder(dividingBy d: LimbDivisor) -> (UInt256, UInt64) {
+        let s = d.shift
+        // `>>` by 64 yields 0 for Swift's smart shifts, which is what s == 0 needs.
+        let inv = 64 &- s
+        var q = UInt256.zero
+        var r: UInt64
+        if w3 != 0 {
+            r = w3 >> inv
+            q.w3 = d.step(&r, (w3 << s) | (w2 >> inv))
+            q.w2 = d.step(&r, (w2 << s) | (w1 >> inv))
+            q.w1 = d.step(&r, (w1 << s) | (w0 >> inv))
+        } else if w2 != 0 {
+            r = w2 >> inv
+            q.w2 = d.step(&r, (w2 << s) | (w1 >> inv))
+            q.w1 = d.step(&r, (w1 << s) | (w0 >> inv))
+        } else if w1 != 0 {
+            r = w1 >> inv
+            q.w1 = d.step(&r, (w1 << s) | (w0 >> inv))
+        } else {
+            r = w0 >> inv
+        }
+        q.w0 = d.step(&r, w0 << s)
+        return (q, r >> s)
     }
 
     @inline(__always)
@@ -541,5 +570,50 @@ extension UInt256: CustomStringConvertible {
 extension UInt256: ExpressibleByIntegerLiteral {
     public init(integerLiteral value: UInt64) {
         self.init(value)
+    }
+}
+
+/// A nonzero 64-bit divisor prepared for repeated division (Moller and Granlund, "Improved
+/// division by invariant integers", Algorithm 4): the normalized divisor `d << shift`, its
+/// reciprocal `floor((2^128 - 1) / normalized) - 2^64`, and the shift.
+struct LimbDivisor {
+    var normalized: UInt64
+    var reciprocal: UInt64
+    var shift: UInt64
+
+    init(_ d: UInt64) {
+        precondition(d != 0, "LimbDivisor requires a nonzero divisor")
+        shift = UInt64(d.leadingZeroBitCount)
+        normalized = d << shift
+        reciprocal = cevm_reciprocal64(normalized)
+    }
+
+    init(normalized: UInt64, reciprocal: UInt64, shift: UInt64) {
+        self.normalized = normalized
+        self.reciprocal = reciprocal
+        self.shift = shift
+    }
+
+    /// One quotient digit of `(r:u0) / normalized` with `r < normalized`; leaves the
+    /// remainder in `r`.
+    @inline(__always)
+    func step(_ r: inout UInt64, _ u0: UInt64) -> UInt64 {
+        let u1 = r
+        let product = reciprocal.multipliedFullWidth(by: u1)
+        let estimate = (UInt128(product.high) << 64 | UInt128(product.low))
+            &+ (UInt128(u1) << 64 | UInt128(u0))
+        var q1 = UInt64(truncatingIfNeeded: estimate >> 64) &+ 1
+        let q0 = UInt64(truncatingIfNeeded: estimate)
+        var rem = u0 &- q1 &* normalized
+        if rem > q0 {
+            q1 &-= 1
+            rem &+= normalized
+        }
+        if _slowPath(rem >= normalized) {
+            q1 &+= 1
+            rem &-= normalized
+        }
+        r = rem
+        return q1
     }
 }

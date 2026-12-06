@@ -19,6 +19,13 @@ static inline uint64_t div_2by1(uint64_t hi, uint64_t lo, uint64_t d, uint64_t *
 #endif
 }
 
+// Reciprocal of a normalized divisor d (top bit set): floor((2^128 - 1) / d) - 2^64.
+uint64_t cevm_reciprocal64(uint64_t d)
+{
+    uint64_t rem;
+    return div_2by1(~d, UINT64_MAX, d, &rem);
+}
+
 // Knuth Algorithm D. u has un limbs with one spare limb above (u[un] is written), v has vn >= 1
 // limbs with v[vn - 1] != 0, and un >= vn. Writes un - vn + 1 quotient limbs to q (when q is
 // not NULL) and leaves the remainder in u[0..vn).

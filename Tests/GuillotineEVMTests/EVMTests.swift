@@ -58,6 +58,51 @@ final class EVMTests: XCTestCase {
         }
     }
 
+    func testConstantDivisorDivAndModOnEveryTier() {
+        // PUSH32 n; PUSH8 c; SWAP1; DIV|MOD computes n / c and n % c, fused into a
+        // reciprocal, shift or mask in Tier 1. Gas must match the unfused opcodes.
+        let divisors: [UInt64] = [0, 1, 2, 3, 8, 10, 0xFF, 0x8000_0000_0000_0000, 0x8000_0000_0000_0001, .max]
+        let dividends: [UInt256] = [.zero, UInt256(5), UInt256(.max), UInt256(.max, .max, 0, 0), .max,
+                                    UInt256(0x1234_5678_9ABC_DEF0, 0x0FED_CBA9_8765_4321, 0xAAAA_BBBB_CCCC_DDDD, 0x0101_0101_0101_0101)]
+        for n in dividends {
+            for c in divisors {
+                let dividend = String(bytesToHex(n.bigEndianBytes).dropFirst(2))
+                let divisor = String(bytesToHex(UInt256(c).bigEndianBytes).suffix(16))
+                let push: String = "7f" + dividend + "67" + divisor + "90"
+                for (opcode, expected) in [("04", n / UInt256(c)), ("06", n % UInt256(c))] {
+                    var gas: UInt64?
+                    for tier in tiers {
+                        let run = execute(returning(push + opcode), tier: tier)
+                        XCTAssertTrue(run.result.success)
+                        XCTAssertEqual(word(run), expected, "\(n) op \(opcode) \(c) on \(tier)")
+                        if let gas { XCTAssertEqual(run.result.gasUsed, gas, "gas on \(tier)") }
+                        gas = run.result.gasUsed
+                    }
+                }
+            }
+        }
+        XCTAssertEqual(UInt256(.max) / UInt256(10), UInt256(1_844_674_407_370_955_161))
+    }
+
+    func testConstantDivisorCompilesToPreparedDivision() {
+        let evm = EVM(fork: .osaka)
+        func ops(_ hex: String) -> [Op] {
+            let code = Code(hexToBytes(hex)!)
+            let entry = evm.compile(code, Schedule(fork: evm.fork), from: 0)
+            return (0..<4).map { entry[$0].op }
+        }
+        // PUSH1 x; PUSH1 c; SWAP1; DIV|MOD; STOP
+        XCTAssertEqual(ops("6064600a900400"), [.block, .pushSmall, .divTopImm, .invalid])
+        XCTAssertEqual(ops("6064600a900600"), [.block, .pushSmall, .modTopImm, .invalid])
+        XCTAssertEqual(ops("60646008900400").prefix(3), [.block, .pushSmall, .shrImm])
+        XCTAssertEqual(ops("60646008900600").prefix(3), [.block, .pushSmall, .andImm])
+        XCTAssertEqual(ops("60645f900400").prefix(3), [.block, .pushSmall, .andImm])
+        let entry = evm.compile(Code(hexToBytes("6064600a900400")!), Schedule(fork: evm.fork), from: 0)
+        XCTAssertEqual(entry[3].imm, 10 << 60)
+        XCTAssertEqual(entry[2].b, 60)
+        XCTAssertEqual(entry[4].op, .stop)
+    }
+
     func testExactGasForStraightLineCode() {
         for tier in tiers {
             // PUSH1 PUSH1 ADD STOP: 21000 + 3 + 3 + 3.

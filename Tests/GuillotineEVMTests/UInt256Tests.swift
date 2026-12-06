@@ -192,4 +192,143 @@ final class UInt256Tests: XCTestCase {
         XCTAssertEqual(UInt256.mulMod(x, x, n), (x % n) == x ? UInt256.mulMod(x % n, x, n) : .zero)
         XCTAssertEqual(UInt256.mulMod(n &- .one, n &- .one, n), .one)
     }
+
+    // MARK: Differential references independent of the optimized paths
+
+    /// Restoring bit-serial division built only on shifts, compares and subtraction.
+    func referenceDivRem(_ n: UInt256, _ d: UInt256) -> (UInt256, UInt256) {
+        if d.isZero { return (.zero, .zero) }
+        var q = UInt256.zero
+        var r = UInt256.zero
+        for i in stride(from: 255, through: 0, by: -1) {
+            // r < d <= 2^256 - 1, so 2r + 1 can carry out of 256 bits.
+            let (doubled, carry) = r.addingReportingOverflow(r)
+            r = doubled | UInt256((n.limb(i >> 6) >> UInt64(i & 63)) & 1)
+            if carry || r >= d {
+                r = r &- d
+                q = q | UInt256.one.shiftedLeft(i)
+            }
+        }
+        return (q, r)
+    }
+
+    /// Truncated 256-bit product from 32-bit half-limb schoolbook multiplication.
+    func referenceMul(_ a: UInt256, _ b: UInt256) -> UInt256 {
+        func halves(_ x: UInt256) -> [UInt64] {
+            (0..<8).map { (x.limb($0 >> 1) >> UInt64(($0 & 1) * 32)) & 0xFFFF_FFFF }
+        }
+        let x = halves(a), y = halves(b)
+        var out = [UInt64](repeating: 0, count: 8)
+        for i in 0..<8 {
+            var carry: UInt64 = 0
+            for j in 0..<(8 - i) {
+                let t = x[i] * y[j] + out[i + j] + carry
+                out[i + j] = t & 0xFFFF_FFFF
+                carry = t >> 32
+            }
+        }
+        return UInt256(out[0] | out[1] << 32, out[2] | out[3] << 32, out[4] | out[5] << 32, out[6] | out[7] << 32)
+    }
+
+    /// Divisors that stress normalization and the reciprocal fixups.
+    var limbDivisors: [UInt64] {
+        var out: [UInt64] = [1, 2, 3, 5, 7, 10, 255, 1000, 0xFFFF_FFFF, 0x1_0000_0001, .max, .max - 1,
+                             0x8000_0000_0000_0001, 0x7FFF_FFFF_FFFF_FFFF, 0xDEAD_BEEF_CAFE_BABE]
+        for k in 0..<64 {
+            out.append(1 << UInt64(k))
+            out.append((1 << UInt64(k)) &- 1)
+            out.append((1 << UInt64(k)) &+ 1)
+        }
+        return out.filter { $0 != 0 }
+    }
+
+    /// Dividends that cover every significant limb count, all-ones limbs and random words.
+    var limbDividends: [UInt256] {
+        [.zero, .one, UInt256(.max), UInt256(.max, .max, 0, 0), UInt256(.max, .max, .max, 0), .max,
+         UInt256(0, 1, 0, 0), UInt256(0, 0, 1, 0), UInt256(0, 0, 0, 1), UInt256(0, 0, 0, 0x8000_0000_0000_0000),
+         UInt256(.max, 0, .max, 0), UInt256(0, .max, 0, .max)] + randomWords(60)
+    }
+
+    func testPreparedLimbDivisionMatchesReference() {
+        for d in limbDivisors {
+            let prepared = LimbDivisor(d)
+            XCTAssertEqual(prepared.normalized >> 63, 1, "normalized \(d)")
+            XCTAssertEqual(prepared.normalized >> prepared.shift, d)
+            for n in limbDividends {
+                let (q, r) = n.quotientAndRemainder(dividingBy: prepared)
+                let (eq, er) = referenceDivRem(n, UInt256(d))
+                XCTAssertEqual(q, eq, "\(n) / \(d)")
+                XCTAssertEqual(UInt256(r), er, "\(n) % \(d)")
+                // The generic path through the C hardware-division code.
+                let (gq, gr) = n.quotientAndRemainder(dividingBy: UInt256(d))
+                XCTAssertEqual(gq, eq, "generic \(n) / \(d)")
+                XCTAssertEqual(gr, er, "generic \(n) % \(d)")
+            }
+        }
+    }
+
+    func testReciprocalDefinition() {
+        // v = floor((2^128 - 1) / d) - 2^64 for normalized d.
+        for d: UInt64 in [0x8000_0000_0000_0000, 0x8000_0000_0000_0001, .max, 0xC000_0000_0000_0000, 0xDEAD_BEEF_CAFE_BABE] {
+            let expected = d.dividingFullWidth((~d, .max)).quotient
+            XCTAssertEqual(LimbDivisor(d).reciprocal, expected, "\(d)")
+        }
+        XCTAssertEqual(LimbDivisor(0x8000_0000_0000_0000).reciprocal, .max)
+        XCTAssertEqual(LimbDivisor(.max).reciprocal, 1)
+    }
+
+    func testMultiLimbDivisionMatchesReference() {
+        let words = randomWords(300) + [.max, UInt256(.max, .max, 0, 0), UInt256(0, 0, 0, 0x8000_0000_0000_0000)]
+        for i in 0..<words.count {
+            let n = words[i]
+            let d = words[(i * 7 + 3) % words.count]
+            let (q, r) = n.quotientAndRemainder(dividingBy: d)
+            let (eq, er) = referenceDivRem(n, d)
+            XCTAssertEqual(q, eq, "\(n) / \(d)")
+            XCTAssertEqual(r, er, "\(n) % \(d)")
+        }
+    }
+
+    func testColumnMultiplyMatchesReference() {
+        let edges: [UInt256] = [.zero, .one, .max, UInt256(.max), UInt256(.max, .max, 0, 0), UInt256(0, 0, 0, 1),
+                                UInt256(.max, 0, .max, 0), UInt256(0, .max, 0, .max), UInt256(.max, .max, .max, 0)]
+        for a in edges {
+            for b in edges {
+                XCTAssertEqual(a &* b, referenceMul(a, b), "\(a) * \(b)")
+            }
+        }
+        let words = randomWords(400)
+        for i in 0..<words.count {
+            let a = words[i]
+            let b = words[(i * 13 + 5) % words.count]
+            XCTAssertEqual(a &* b, referenceMul(a, b), "\(a) * \(b)")
+            XCTAssertEqual(UInt256.mulSlow(a, b), referenceMul(a, b), "mulSlow \(a) * \(b)")
+        }
+    }
+
+    func testWideMulModMatchesReference() {
+        // (a * b) mod m by bit-serial reduction of the 512-bit product a * b = sum of shifted b.
+        func reference(_ a: UInt256, _ b: UInt256, _ m: UInt256) -> UInt256 {
+            var r = UInt256.zero
+            let bm = referenceDivRem(b, m).1
+            for i in stride(from: 255, through: 0, by: -1) {
+                let (doubled, carry) = r.addingReportingOverflow(r)
+                r = doubled
+                if carry || r >= m { r = r &- m }
+                if (a.limb(i >> 6) >> UInt64(i & 63)) & 1 == 1 {
+                    let (sum, c) = r.addingReportingOverflow(bm)
+                    r = sum
+                    if c || r >= m { r = r &- m }
+                }
+            }
+            return r
+        }
+        let words = randomWords(120)
+        for i in stride(from: 0, to: words.count - 2, by: 3) {
+            let (a, b, m) = (words[i], words[i + 1], words[i + 2])
+            if m.isZero { continue }
+            XCTAssertEqual(UInt256.mulMod(a, b, m), reference(a, b, m), "mulmod \(a) \(b) \(m)")
+        }
+        XCTAssertEqual(UInt256.mulMod(.max, .max, UInt256(0, 0, 0, 1)), reference(.max, .max, UInt256(0, 0, 0, 1)))
+    }
 }

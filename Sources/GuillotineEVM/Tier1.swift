@@ -52,8 +52,11 @@ enum Op: UInt8 {
     case dupIszeroJumpi, dupJumpi, dupPairLtJumpi
     case dup2Mstore
     case swap1Sub, swap1Div
-    /// PUSH SWAP1 SUB and PUSH SWAP1 DIV: the top word minus or divided by the immediate.
-    case subTopImm, divTopImm
+    /// PUSH SWAP1 SUB: the top word minus the immediate.
+    case subTopImm
+    /// PUSH SWAP1 DIV and PUSH SWAP1 MOD by a constant that is not zero or a power of two:
+    /// `imm` is the reciprocal, `b` the shift and the next slot's `imm` the normalized divisor.
+    case divTopImm, modTopImm
     // DUPn + OP: `a` is n.
     case dupAdd, dupSub, dupMul, dupLt, dupGt, dupEq, dupAnd
     /// Consecutive POPs: `imm` is the count.
@@ -545,11 +548,27 @@ extension EVM {
                     pc = next + 1
                     continue
                 }
-                if small && follower == 0x90 && (bytes[next + 1] == 0x03 || bytes[next + 1] == 0x04) {
+                if small && follower == 0x90 && (bytes[next + 1] == 0x03 || bytes[next + 1] == 0x04 || bytes[next + 1] == 0x06) {
+                    let consumer = bytes[next + 1]
                     e.account(opcode)
                     e.account(0x90)
-                    e.account(bytes[next + 1])
-                    e.emit(bytes[next + 1] == 0x03 ? .subTopImm : .divTopImm, imm: value.w0)
+                    e.account(consumer)
+                    let d = value.w0
+                    if consumer == 0x03 {
+                        e.emit(.subTopImm, imm: d)
+                    } else if d & (d &- 1) == 0 {
+                        // Zero yields zero; a power of two 2^k divides by a shift or reduces by a mask.
+                        let k = d.trailingZeroBitCount
+                        if consumer == 0x04 {
+                            e.emit(d == 0 ? .andImm : .shrImm, imm: d == 0 ? 0 : UInt64(k))
+                        } else {
+                            e.emit(.andImm, imm: d == 0 ? 0 : d &- 1)
+                        }
+                    } else {
+                        let divisor = LimbDivisor(d)
+                        e.emit(consumer == 0x04 ? .divTopImm : .modTopImm, b: Int(divisor.shift), imm: divisor.reciprocal)
+                        e.emit(.invalid, imm: divisor.normalized)
+                    }
                     pc = next + 2
                     continue
                 }
@@ -1426,7 +1445,13 @@ extension EVM {
                 case .divImm:
                     top = UInt256(item.imm) / top
                 case .divTopImm:
-                    top = top / UInt256(item.imm)
+                    let divisor = LimbDivisor(normalized: ip[1].imm, reciprocal: item.imm, shift: UInt64(item.b))
+                    top = top.quotientAndRemainder(dividingBy: divisor).0
+                    ip += 1
+                case .modTopImm:
+                    let divisor = LimbDivisor(normalized: ip[1].imm, reciprocal: item.imm, shift: UInt64(item.b))
+                    top = UInt256(top.quotientAndRemainder(dividingBy: divisor).1)
+                    ip += 1
                 case .andImm:
                     top = UInt256(top.w0 & item.imm)
                 case .orImm:
