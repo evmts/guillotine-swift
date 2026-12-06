@@ -15,8 +15,12 @@ let swiftFlags: [SwiftSetting] = [
         [
             "-cross-module-optimization", "-enforce-exclusivity=unchecked",
             // Let LLVM tail-duplicate the interpreter's dispatch block into every handler
-            // (threaded dispatch); the default limits stop at 16 predecessors.
+            // (threaded dispatch); the default limits stop at 16 predecessors and 20 instructions.
             "-Xllvm", "-tail-dup-pred-size=4096", "-Xllvm", "-tail-dup-succ-size=4096",
+            "-Xllvm", "-tail-dup-indirect-size=64",
+            // Keep 256-bit words as four scalar limbs in memory. Vector loads of a word whose
+            // limbs were just stored one by one cannot be store-forwarded and stall the loop.
+            "-Xllvm", "-vectorize-slp=false", "-Xllvm", "-combiner-store-merging=false",
         ] + swiftCpuFlags, .when(configuration: .release)),
 ]
 

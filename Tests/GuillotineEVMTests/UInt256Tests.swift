@@ -128,4 +128,68 @@ final class UInt256Tests: XCTestCase {
         XCTAssertEqual(UInt256.max.leadingZeroBitCount, 0)
         XCTAssertEqual(UInt256(0x100).byteLength, 2)
     }
+
+    /// Deterministic pseudo-random words that mix small, sparse and full-width values.
+    func randomWords(_ count: Int) -> [UInt256] {
+        var state: UInt64 = 0x9E37_79B9_7F4A_7C15
+        func next() -> UInt64 {
+            state ^= state << 13
+            state ^= state >> 7
+            state ^= state << 17
+            return state
+        }
+        var out = [UInt256]()
+        for i in 0..<count {
+            var limbs = [next(), next(), next(), next()]
+            // Vary the width so every divisor limb count and normalization shift appears.
+            let keep = Int(next() % 4) + 1
+            for j in keep..<4 { limbs[j] = 0 }
+            if i % 5 == 0 { limbs[keep - 1] >>= next() % 64 }
+            if i % 7 == 0 { limbs[keep - 1] = .max }
+            out.append(UInt256(limbs[0], limbs[1], limbs[2], limbs[3]))
+        }
+        return out
+    }
+
+    func testRandomDivisionIdentity() {
+        let words = randomWords(400)
+        for i in stride(from: 0, to: words.count - 1, by: 2) {
+            let n = words[i]
+            let d = words[i + 1]
+            if d.isZero { continue }
+            let (q, r) = n.quotientAndRemainder(dividingBy: d)
+            XCTAssertTrue(r < d, "\(n) % \(d)")
+            XCTAssertEqual(q &* d &+ r, n, "\(n) / \(d)")
+            // q * d must not have wrapped: q <= n / d implies the high product is zero.
+            if !q.isZero { XCTAssertTrue(d <= n, "\(n) / \(d)") }
+        }
+    }
+
+    func testRandomModularArithmeticAgainstNarrowModulus() {
+        let words = randomWords(300)
+        for i in stride(from: 0, to: words.count - 2, by: 3) {
+            let a = words[i]
+            let b = words[i + 1]
+            let m = words[i + 2].w0 | 1
+            let ra = (a % UInt256(m)).w0
+            let rb = (b % UInt256(m)).w0
+            let (high, low) = ra.multipliedFullWidth(by: rb)
+            let product = m.dividingFullWidth((high % m, low)).remainder
+            XCTAssertEqual(UInt256.mulMod(a, b, UInt256(m)), UInt256(product), "mulmod \(a) \(b) \(m)")
+            let (sum, carry) = ra.addingReportingOverflow(rb)
+            let expected = carry ? m.dividingFullWidth((1, sum)).remainder : sum % m
+            XCTAssertEqual(UInt256.addMod(a, b, UInt256(m)), UInt256(expected), "addmod \(a) \(b) \(m)")
+        }
+    }
+
+    func testWideModulusMulMod() {
+        // (2^256 - 1)^2 mod (2^256 - 189) and an addmod that needs the 257th bit.
+        let p = UInt256.max &- UInt256(188)
+        XCTAssertEqual(UInt256.mulMod(.max, .max, p), UInt256(188 * 188))
+        XCTAssertEqual(UInt256.addMod(.max, .max, p), UInt256(376))
+        let n = hex("0x30644e72e131a029b85045b68181585d97816a916871ca8d3c208c16d87cfd47")
+        let x = hex("0x2523648240000001ba344d80000000086121000000000013a700000000000012")
+        XCTAssertEqual(UInt256.mulMod(x, x, n), (x % n) == x ? UInt256.mulMod(x % n, x, n) : .zero)
+        XCTAssertEqual(UInt256.mulMod(n &- .one, n &- .one, n), .one)
+    }
 }

@@ -14,10 +14,14 @@ struct Options {
     var threads = ProcessInfo.processInfo.activeProcessorCount
     var tier = TierPolicy.adaptive
     var maxFailuresShown = 40
+    /// Adaptive-policy overrides, for stressing tier transitions.
+    var hotThreshold: UInt32?
+    var osrBackJumps: Int?
+    var coldArrivals: Int?
 }
 
 func usage() -> Never {
-    FileHandle.standardError.write(Data("usage: guillotine-swift-eest --dir <path> [--filter <substr>] [--threads N] [--tier baseline|fused|adaptive] [--show-failures N]\n".utf8))
+    FileHandle.standardError.write(Data("usage: guillotine-swift-eest --dir <path> [--filter <substr>] [--threads N] [--tier baseline|fused|adaptive] [--show-failures N] [--hot-threshold N] [--osr-backjumps N] [--cold-arrivals N]\n".utf8))
     exit(2)
 }
 
@@ -46,6 +50,15 @@ func parseOptions() -> Options {
         case "--show-failures":
             guard let n = Int(value()) else { usage() }
             options.maxFailuresShown = n
+        case "--hot-threshold":
+            guard let n = UInt32(value()) else { usage() }
+            options.hotThreshold = n
+        case "--osr-backjumps":
+            guard let n = Int(value()) else { usage() }
+            options.osrBackJumps = n
+        case "--cold-arrivals":
+            guard let n = Int(value()) else { usage() }
+            options.coldArrivals = n
         default: usage()
         }
     }
@@ -200,7 +213,7 @@ func parsePre(_ json: JSON) throws -> [PreAccount] {
     return out
 }
 
-func runCase(_ test: TestCase, forkName: String, fork: Fork, post: JSON, tier: TierPolicy) throws -> Outcome {
+func runCase(_ test: TestCase, forkName: String, fork: Fork, post: JSON, options: Options) throws -> Outcome {
     let env = test.env
     let state = State()
     for account in test.pre {
@@ -208,7 +221,10 @@ func runCase(_ test: TestCase, forkName: String, fork: Fork, post: JSON, tier: T
         for (key, value) in account.storage where !value.isZero { state.setStorage(account.address, key, value) }
     }
     let evm = EVM(fork: fork, state: state)
-    evm.tierPolicy = tier
+    evm.tierPolicy = options.tier
+    if let hotThreshold = options.hotThreshold { evm.hotThreshold = hotThreshold }
+    if let osrBackJumps = options.osrBackJumps { evm.osrBackJumps = osrBackJumps }
+    if let coldArrivals = options.coldArrivals { evm.coldArrivals = coldArrivals }
     evm.block.number = try u64(env["currentNumber"], "currentNumber")
     evm.block.timestamp = try u64(env["currentTimestamp"], "currentTimestamp")
     evm.block.coinbase = try address(env["currentCoinbase"], "currentCoinbase")
@@ -396,7 +412,7 @@ func runFile(_ path: String, options: Options, shared: Shared) {
             for (index, post) in entries.array.enumerated() {
                 let id = "\(name) [\(forkName) #\(index)]"
                 do {
-                    record(forkName, id, try runCase(test, forkName: forkName, fork: fork, post: post, tier: options.tier))
+                    record(forkName, id, try runCase(test, forkName: forkName, fork: fork, post: post, options: options))
                 } catch {
                     record(forkName, id, .fail("fixture error: \(error)"))
                 }

@@ -1,0 +1,134 @@
+# guillotine-swift
+
+An Ethereum Virtual Machine interpreter in Swift 6, built on the architecture of the Zig [Guillotine](https://github.com/evmts/guillotine) EVM.
+
+| | |
+|---|---|
+| Consensus | 66,652 / 66,652 EEST `tests@v21.0.3` state tests, Frontier to Osaka |
+| Parity | 45 / 45 cross-EVM workloads match Zig Guillotine on success, gas used and output bytes |
+| Speed | 0.91x the time of Zig Guillotine warm, 1.02x cold (geomean of 45 workloads, Linux x86_64) |
+
+Measurements and method: [BENCHMARKS.md](BENCHMARKS.md).
+
+## Architecture
+
+```
+            transaction
+                 |
+        +--------v---------+        validation, intrinsic gas, EIP-7702,
+        |  EVM.transact    |        fees, refunds, EIP-7623 floor
+        +--------+---------+
+                 |
+        +--------v---------+        one loop for all call depths:
+        |  frame driver    |        no native recursion
+        +---+----------+---+
+            |          |
+   +--------v--+   +---v-----------+
+   |  Tier 0   |-->|    Tier 1     |   promote: hot loop or hot contract
+   | baseline  |<--|    fused      |   demote: cold block in a promoted frame
+   +-----------+   +---------------+
+            |          |
+        +---v----------v---+
+        |  State           |        flat slot table, undo log,
+        +------------------+        epoch-tagged warm sets
+```
+
+**Tier 0 (cold baseline)** runs raw bytecode. One table lookup per opcode supplies static gas and stack bounds. Jump destinations are validated locally (step back to a byte that provably starts an instruction, decode forward), so a contract that runs once is never scanned in full.
+
+**Tier 1 (fused dispatch schedule)** runs 16-byte dispatch items compiled from bytecode one basic-block unit at a time, only for code that executes:
+
+- gas and stack bounds are checked once per basic block;
+- `PUSH`+`JUMP`/`JUMPI` resolve to the address of the target block on their first taken execution;
+- superinstructions fuse `PUSH`+`ADD/SUB/MUL/DIV/AND/OR/XOR/SHL/SHR`, `PUSH`+`MLOAD/MSTORE`, `ISZERO/EQ/LT/GT`+`PUSH`+`JUMPI`, `DUPn`+`ISZERO`+`PUSH`+`JUMPI`, `DUPn`+op, `SWAP1`+op, `PUSH`+`SWAP1`+`SUB/DIV`, `DUP2`+`MSTORE`, `SWAPn`+`POP`, `DUP`+`DUP`, `SWAP`+`SWAP`, `PUSH`+`PUSH`, the 160-bit address mask, and runs of `POP`;
+- the top stack word lives in registers.
+
+**Adaptive policy.** Code starts on Tier 0. A frame moves to Tier 1 mid-run after 64 backward jumps (on-stack replacement), and a contract starts on Tier 1 after 64 frames. A frame promoted for a loop returns to Tier 0 when it reaches a block that has not been seen before, so cold code is not compiled.
+
+**Hot path.** The interpreter loops read and write a plain-data `Frame` through a raw pointer: no heap allocation, no existential dispatch and no reference counting inside the loop. `UInt256` is a `@frozen` struct of four 64-bit limbs. Stacks and memory are per-depth slabs that are reused across calls.
+
+**State.** Accounts and storage slots live in open-addressing tables. Every change appends to a flat undo log. Warm addresses, warm slots, touched accounts and transient storage carry a transaction epoch, so starting a transaction resets them by incrementing a counter.
+
+**Precompiles.** `0x01` to `0x11` and `0x100` (P256VERIFY) are implemented in C (`Sources/CEvmDeps`) over libsecp256k1, blst, mcl, GMP and OpenSSL.
+
+## Layout
+
+| Path | Contents |
+|---|---|
+| `Sources/GuillotineEVM` | `UInt256`, `State`, Tier 0 and Tier 1 interpreters, host operations, transaction processing, RLP, trie |
+| `Sources/CEvmDeps` | C interop: Keccak-256, precompiles, 256-bit division, JSON |
+| `Sources/guillotine-swift-eest` | Parallel EEST state-test runner |
+| `Sources/guillotine-swift-bench` | Cross-EVM benchmark CLI |
+| `scripts/cf_run.sh` | Runs any command in a Cloudflare Container with the toolchain, deps and fixtures |
+| `scripts/bench_compare.py` | Parity and timing against the Zig `guillotine-compare` binary |
+
+## Build and test
+
+Builds, tests and benchmarks run in Cloudflare Containers. The C target links prebuilt libraries from `/opt/evm-deps`, which the container provides.
+
+```sh
+./scripts/cf_run.sh "swift build -c release && swift test"
+```
+
+## Run the state tests
+
+```sh
+NEED_EEST=1 ./scripts/cf_run.sh "swift build -c release && .build/release/guillotine-swift-eest --dir \$EEST_DIR --threads 4"
+# EEST SUMMARY: passed=66652 failed=0 total=66652
+```
+
+| Flag | Meaning |
+|---|---|
+| `--dir <path>` | Fixture directory, searched recursively |
+| `--filter <substr>` | Run cases whose file path or test name contains the substring |
+| `--threads N` | Worker threads (default: all cores) |
+| `--tier baseline\|fused\|adaptive` | Interpreter tier policy (default `adaptive`) |
+| `--show-failures N` | Failures to print (default 40) |
+
+The runner checks the post-state root, the logs hash and the expected transaction exception of every case. It exits nonzero when any case fails.
+
+## Run a benchmark
+
+```sh
+guillotine-swift-bench --workload <path.json> --engine guillotine-swift --mode warm \
+  --warmup 20 --min-samples 15 --max-samples 200 --target-ms 1500
+```
+
+It prints one JSON line:
+
+```json
+{"status":"ok","engine":"guillotine-swift","mode":"warm","workload":"counter","hardfork":"OSAKA","success":true,"gas_used":43363,"output_hex":"0x","median_ns":311.00,"mean_ns":318.42,"p95_ns":350.00,"samples":200,...}
+```
+
+`--mode warm` reuses one EVM, so analysis caches stay warm. `--mode cold` drops every cached analysis before each sample and times a fresh EVM. Every sample must reproduce the first run's success flag, gas used and output bytes, or the run reports `"status":"failed"`. `--engine guillotine-swift-baseline` and `--engine guillotine-swift-fused` pin the tier.
+
+## Use the library
+
+```swift
+import GuillotineEVM
+
+let state = State()
+state.setAccount(sender, balance: UInt256(1_000_000_000), nonce: 0, code: [])
+state.setAccount(contract, balance: .zero, nonce: 1, code: bytecode)
+
+let evm = EVM(fork: .osaka, state: state)
+evm.block.gasLimit = 30_000_000
+
+var tx = Transaction()
+tx.sender = sender
+tx.to = contract
+tx.gasLimit = 100_000
+
+let result = evm.transact(tx)      // commits; evm.simulate(tx) discards
+print(result.success, result.gasUsed, Array(evm.output))
+print(state.stateRoot())
+```
+
+An `EVM` and its `State` are single-threaded. Use one pair per thread.
+
+## Scope
+
+Supported: Frontier, Homestead, Tangerine Whistle, Spurious Dragon, Byzantium, Constantinople, Petersburg, Istanbul, Berlin, London, Paris, Shanghai, Cancun, Prague and Osaka. Not supported: Amsterdam, block-level processing (withdrawals, system contracts, block rewards) and persistent storage.
+
+## License
+
+MIT. See [LICENSE](LICENSE).

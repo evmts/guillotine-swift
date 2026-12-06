@@ -148,11 +148,13 @@ extension EVM {
 
     /// `a * b`, or nil when the product overflows 256 bits.
     static func checkedMul(_ a: UInt256, _ b: UInt64) -> UInt256? {
-        withUnsafeTemporaryAllocation(of: UInt64.self, capacity: 8) { out in
-            UInt256.mulFull(a, UInt256(b), out.baseAddress!)
-            if (out[4] | out[5] | out[6] | out[7]) != 0 { return nil }
-            return UInt256(out[0], out[1], out[2], out[3])
-        }
+        var carry: UInt64 = 0
+        var r0: UInt64, r1: UInt64, r2: UInt64, r3: UInt64
+        (r0, carry) = UInt256.mac(0, a.w0, b, 0)
+        (r1, carry) = UInt256.mac(0, a.w1, b, carry)
+        (r2, carry) = UInt256.mac(0, a.w2, b, carry)
+        (r3, carry) = UInt256.mac(0, a.w3, b, carry)
+        return carry == 0 ? UInt256(r0, r1, r2, r3) : nil
     }
 
     /// Executes `tx` and discards every state change, as `eth_call` does.

@@ -29,8 +29,8 @@ extension EVM {
         var pc = f.pointee.pc
         var sp = f.pointee.sp
         var gas = f.pointee.gas
-        // Backward jumps taken in this activation; past the limit the frame moves to Tier 1.
-        var backJumps = 0
+        // Backward jumps taken by this frame on Tier 0; past the limit the frame moves to Tier 1.
+        var backJumps = f.pointee.backJumps
         let promoteAfter = tierPolicy == .adaptive ? osrBackJumps : Int.max
 
         while true {
@@ -250,6 +250,7 @@ extension EVM {
                 if dest <= pc {
                     backJumps &+= 1
                     if backJumps > promoteAfter {
+                        f.pointee.backJumps = backJumps
                         f.pointee.pc = dest
                         f.pointee.sp = sp
                         f.pointee.gas = gas
@@ -273,6 +274,7 @@ extension EVM {
                     if dest <= pc {
                         backJumps &+= 1
                         if backJumps > promoteAfter {
+                            f.pointee.backJumps = backJumps
                             f.pointee.pc = dest
                             f.pointee.sp = sp
                             f.pointee.gas = gas
@@ -346,6 +348,7 @@ extension EVM {
                 gas = f.pointee.gas
                 if status == 2 {
                     f.pointee.sp = sp
+                    f.pointee.backJumps = backJumps
                     return .call
                 }
             case 0xF1, 0xF2, 0xF4, 0xFA:
@@ -356,6 +359,7 @@ extension EVM {
                 gas = f.pointee.gas
                 if status == 2 {
                     f.pointee.sp = sp
+                    f.pointee.backJumps = backJumps
                     return .call
                 }
             case 0xF3, 0xFD:

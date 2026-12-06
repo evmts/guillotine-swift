@@ -14,6 +14,8 @@ enum Exit: UInt8 {
     case call
     /// A Tier 0 frame proved hot at a backward jump: continue it on Tier 1 at `pc`.
     case promote
+    /// An on-stack-replaced Tier 1 frame reached a cold block: continue it on Tier 0 at `pc`.
+    case demote
 }
 
 /// One call frame. Plain data only: the interpreter loop reads and writes it through a raw
@@ -63,6 +65,10 @@ struct Frame {
     /// Tier 1 only: the schedule being run (retained) and the item to resume at.
     var schedule: Unmanaged<Schedule>?
     var ip: UnsafeMutablePointer<DispatchItem>?
+    /// True when the frame entered Tier 1 by on-stack replacement of a hot loop.
+    var osr: Bool
+    /// Backward jumps this frame has taken on Tier 0.
+    var backJumps: Int
 
     static func empty() -> Frame {
         let nowhere = UnsafeMutablePointer<UInt256>(bitPattern: 16)!
@@ -73,7 +79,7 @@ struct Frame {
             retBuf: nil, retCap: 0, address: .zero, addressIndex: 0, caller: .zero, value: .zero,
             isStatic: false, isCreate: false, depth: 0, outOffset: 0, outSize: 0,
             snapshot: Snapshot(journal: 0, logs: 0, logData: 0, refund: 0),
-            parentOutOffset: 0, parentOutSize: 0, jumpdests: nil, schedule: nil, ip: nil)
+            parentOutOffset: 0, parentOutSize: 0, jumpdests: nil, schedule: nil, ip: nil, osr: false, backJumps: 0)
     }
 }
 
@@ -107,8 +113,8 @@ public final class EVM {
     public let state: State
     public var block = BlockContext()
     public var tierPolicy = TierPolicy.adaptive
-    /// Number of frames a contract runs on Tier 0 before `adaptive` promotes it to Tier 1.
-    public var hotThreshold: UInt32 = 2
+    /// Number of frames a contract runs on Tier 0 before `adaptive` starts its frames on Tier 1.
+    public var hotThreshold: UInt32 = 64
 
     // Transaction context.
     var origin = Address.zero
@@ -141,7 +147,10 @@ public final class EVM {
     var scratchCapacity = 0
     var scratchMarks: ContiguousArray<(Int32, Int32)> = []
     /// Backward jumps a Tier 0 frame takes before `adaptive` moves it to Tier 1 mid-run.
-    public var osrBackJumps = 8
+    public var osrBackJumps = 64
+    /// Arrivals at an uncompiled block that an on-stack-replaced frame runs on Tier 0 before
+    /// the block is compiled.
+    public var coldArrivals = 1
 
     /// Output of the last transaction (valid until the next one).
     var outputBuf: UnsafeMutablePointer<UInt8>?
@@ -280,6 +289,8 @@ public final class EVM {
         f.pointee.jumpdests = code.jumpdests
         f.pointee.schedule = nil
         f.pointee.ip = nil
+        f.pointee.osr = false
+        f.pointee.backJumps = 0
         return f
     }
 
@@ -316,6 +327,10 @@ public final class EVM {
             }
             if exit == .promote {
                 promote(f)
+                continue
+            }
+            if exit == .demote {
+                demote(f)
                 continue
             }
             if depth == start { return exit }

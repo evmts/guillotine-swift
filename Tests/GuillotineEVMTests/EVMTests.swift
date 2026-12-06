@@ -310,15 +310,24 @@ final class EVMTests: XCTestCase {
         XCTAssertEqual(entry[1].a, 0)
         XCTAssertEqual(entry[1].imm, 4)
         XCTAssertNil(schedule.lookup(4))
-        // The jump target compiles on demand: JUMPDEST + 2 PUSH + ADD + ISZERO + PUSH + JUMPI, then STOP.
+        // The jump target compiles on demand: JUMPDEST + 2 PUSH + ADD + ISZERO + PUSH + JUMPI.
+        // The unit ends at the JUMPI; its fall-through is a stub until execution gets there.
         XCTAssertTrue(code.validateJumpdest(4))
         let target = evm.compile(code, schedule, from: 4)
-        let ops = (0..<5).map { target[$0].op }
-        XCTAssertEqual(ops, [.block, .pushSmall, .addImm, .iszeroJumpi, .block])
+        let ops = (0..<4).map { target[$0].op }
+        XCTAssertEqual(ops, [.block, .pushSmall, .addImm, .iszeroJumpi])
         XCTAssertEqual(target[0].b, 1 + 3 + 3 + 3 + 3 + 3 + 10)
-        XCTAssertEqual(target[5].op, .stop)
+        XCTAssertEqual(target[4].op, .fall)
+        XCTAssertEqual(target[4].imm, 14)
         XCTAssertEqual(schedule.lookup(4), target)
         XCTAssertEqual(schedule.lookup(0), entry)
+        // The fall-through (STOP) is written over the stub, so falling through costs no jump.
+        let before = schedule.itemCount
+        let continued = evm.compile(code, schedule, from: 14, replacing: target + 4)
+        XCTAssertEqual(continued, target + 4)
+        XCTAssertEqual(target[4].op, .block)
+        XCTAssertEqual(target[5].op, .stop)
+        XCTAssertEqual(schedule.itemCount, before + 1)
     }
 
     func testLocalJumpdestValidation() {

@@ -158,10 +158,18 @@ func main() -> Never {
     if !tx.accessList.isEmpty { tx.type = 1 }
 
     let policy: TierPolicy = options.engine == "guillotine-swift-baseline" ? .baseline : options.engine == "guillotine-swift-fused" ? .fused : .adaptive
+    // Tuning knobs for the adaptive policy (defaults come from the library).
+    let environment = ProcessInfo.processInfo.environment
+    let hotThreshold = environment["GUILLOTINE_HOT_THRESHOLD"].flatMap { UInt32($0) }
+    let osrBackJumps = environment["GUILLOTINE_OSR_BACKJUMPS"].flatMap { Int($0) }
+    let coldArrivals = environment["GUILLOTINE_COLD_ARRIVALS"].flatMap { Int($0) }
     func makeEVM() -> EVM {
         let evm = EVM(fork: fork, state: state)
         evm.block = block
         evm.tierPolicy = policy
+        if let hotThreshold { evm.hotThreshold = hotThreshold }
+        if let osrBackJumps { evm.osrBackJumps = osrBackJumps }
+        if let coldArrivals { evm.coldArrivals = coldArrivals }
         return evm
     }
 
