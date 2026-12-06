@@ -16,6 +16,12 @@ enum Op: UInt8 {
     /// PUSH of a wider value: the 32-byte constant occupies the next two schedule slots.
     case pushBig
     case dup, swap, log
+    /// Two small PUSHes: `imm` then `b`.
+    case push2
+    /// DUPa DUPb and SWAPa SWAPb: `a` and `b` are the two indices.
+    case dupDup, swapSwap
+    /// SWAPn POP: `a` is n.
+    case swapPop
     case create, create2, call, callcode, delegatecall, staticcall, ret, revert, selfdestruct
 
     // Static jump resolution. `imm` holds the target program counter until the first taken
@@ -39,8 +45,12 @@ enum Op: UInt8 {
     // Compare-and-branch: OP + PUSH + JUMPI, linked like the static jumps.
     case iszeroJumpi, eqJumpi, ltJumpi, gtJumpi
 
+    /// DUPn ISZERO PUSH JUMPI and DUPn PUSH JUMPI: `b` is n; linked like the static jumps.
+    case dupIszeroJumpi, dupJumpi
     case dup2Mstore
-    case swap1Sub, swap1Div, swap1Pop
+    case swap1Sub, swap1Div
+    /// PUSH SWAP1 SUB and PUSH SWAP1 DIV: the top word minus or divided by the immediate.
+    case subTopImm, divTopImm
     // DUPn + OP: `a` is n.
     case dupAdd, dupSub, dupMul, dupLt, dupGt, dupEq, dupAnd
     /// Consecutive POPs: `imm` is the count.
@@ -54,7 +64,7 @@ struct DispatchItem {
     var op: Op
     /// Small operand: DUP/SWAP index, LOG topic count, a jump's linked flag, or a block's minimum stack height.
     var a: UInt16
-    /// A block's static gas.
+    /// A block's static gas, or a second small operand.
     var b: UInt32
     /// Inline immediate, jump target, or a block's maximum stack growth.
     var imm: UInt64
@@ -267,10 +277,39 @@ extension EVM {
                 scratchCapacity = capacity
             }
         }
-        func emit(_ op: Op, a: Int = 0, imm: UInt64 = 0) {
+        func emit(_ op: Op, a: Int = 0, b: Int = 0, imm: UInt64 = 0) {
             reserve(1)
-            scratch![n] = DispatchItem(op: op, a: UInt16(truncatingIfNeeded: a), b: 0, imm: imm)
+            scratch![n] = DispatchItem(op: op, a: UInt16(truncatingIfNeeded: a), b: UInt32(truncatingIfNeeded: b), imm: imm)
             n += 1
+        }
+        /// PUSH1..PUSH32 at `at` followed by JUMPI with a plausible destination: the destination, else nil.
+        func branchTarget(_ at: Int) -> (target: UInt64, length: Int)? {
+            let p = bytes[at]
+            if p < 0x60 || p > 0x7F { return nil }
+            let length = Int(p) - 0x5F
+            let target = pushValue(at, length)
+            if bytes[at + 1 + length] != 0x57 || !plausibleTarget(target) { return nil }
+            return (target.w0, length)
+        }
+        /// True when the DUP at `at` fuses with the opcodes after it.
+        func dupFuses(_ at: Int) -> Bool {
+            let follower = bytes[at + 1]
+            switch follower {
+            case 0x01, 0x02, 0x03, 0x10, 0x11, 0x14, 0x16: return true
+            case 0x52: return bytes[at] == 0x81
+            case 0x15: return branchTarget(at + 2) != nil
+            default: return branchTarget(at + 1) != nil
+            }
+        }
+        /// True when the SWAP at `at` fuses with the opcode after it.
+        func swapFuses(_ at: Int) -> Bool {
+            let follower = bytes[at + 1]
+            if follower == 0x50 { return true }
+            if bytes[at] != 0x90 { return false }
+            switch follower {
+            case 0x01, 0x02, 0x03, 0x04, 0x10, 0x11, 0x14, 0x16, 0x17, 0x18: return true
+            default: return false
+            }
         }
         func emitWord(_ value: UInt256) {
             reserve(2)
@@ -410,8 +449,32 @@ extension EVM {
                     pc = next + 1
                     continue
                 }
+                if small && follower == 0x90 && (bytes[next + 1] == 0x03 || bytes[next + 1] == 0x04) {
+                    account(opcode)
+                    account(0x90)
+                    account(bytes[next + 1])
+                    emit(bytes[next + 1] == 0x03 ? .subTopImm : .divTopImm, imm: value.w0)
+                    pc = next + 2
+                    continue
+                }
                 account(opcode)
                 if small {
+                    // Pair with a following small PUSH unless that PUSH fuses with its own consumer.
+                    if follower >= 0x5F && follower <= 0x63 && defined(follower) {
+                        let secondLength = follower == 0x5F ? 0 : Int(follower) - 0x5F
+                        let after = bytes[next + 1 + secondLength]
+                        let consumed = after == 0x56 || after == 0x57 || after == 0x01 || after == 0x02 || after == 0x03
+                            || after == 0x04 || after == 0x16 || after == 0x17 || after == 0x18 || after == 0x1B
+                            || after == 0x1C || after == 0x51 || after == 0x52 || after == 0x90
+                            || (after >= 0x5F && after <= 0x63)
+                        if !consumed {
+                            let second = follower == 0x5F ? UInt256.zero : pushValue(next, secondLength)
+                            account(follower)
+                            emit(.push2, b: Int(second.w0), imm: value.w0)
+                            pc = next + 1 + secondLength
+                            continue
+                        }
+                    }
                     emit(.pushSmall, imm: value.w0)
                 } else {
                     emit(.pushBig)
@@ -439,7 +502,7 @@ extension EVM {
                 }
             }
 
-            // DUPn + OP.
+            // DUPn, fused with what follows.
             if opcode >= 0x80 && opcode <= 0x8F {
                 let index = Int(opcode) - 0x7F
                 let follower = bytes[pc + 1]
@@ -448,6 +511,25 @@ extension EVM {
                     account(follower)
                     emit(.dup2Mstore)
                     pc += 2
+                    continue
+                }
+                if follower == 0x15, let branch = branchTarget(pc + 2) {
+                    account(opcode)
+                    account(0x15)
+                    account(bytes[pc + 2])
+                    account(0x57)
+                    emit(.dupIszeroJumpi, b: index, imm: branch.target)
+                    closeBlock()
+                    pc += 4 + branch.length
+                    continue
+                }
+                if let branch = branchTarget(pc + 1) {
+                    account(opcode)
+                    account(bytes[pc + 1])
+                    account(0x57)
+                    emit(.dupJumpi, b: index, imm: branch.target)
+                    closeBlock()
+                    pc += 3 + branch.length
                     continue
                 }
                 var fused: Op?
@@ -468,18 +550,34 @@ extension EVM {
                     pc += 2
                     continue
                 }
+                // Two DUPs in a row, unless the second fuses better with its own follower.
+                if follower >= 0x80 && follower <= 0x8F && !dupFuses(pc + 1) {
+                    account(opcode)
+                    account(follower)
+                    emit(.dupDup, a: index, b: Int(follower) - 0x7F)
+                    pc += 2
+                    continue
+                }
                 account(opcode)
                 emit(.dup, a: index)
                 pc += 1
                 continue
             }
 
-            // SWAPn, with SWAP1 + OP fusion.
+            // SWAPn, fused with what follows.
             if opcode >= 0x90 && opcode <= 0x9F {
                 let index = Int(opcode) - 0x8F
+                let follower = bytes[pc + 1]
+                if follower == 0x50 {
+                    account(opcode)
+                    account(follower)
+                    emit(.swapPop, a: index)
+                    pc += 2
+                    continue
+                }
                 if index == 1 {
                     var fused: Op?
-                    switch bytes[pc + 1] {
+                    switch follower {
                     case 0x01: fused = .add
                     case 0x02: fused = .mul
                     case 0x16: fused = .and
@@ -490,16 +588,23 @@ extension EVM {
                     case 0x11: fused = .lt
                     case 0x03: fused = .swap1Sub
                     case 0x04: fused = .swap1Div
-                    case 0x50: fused = .swap1Pop
                     default: fused = nil
                     }
                     if let fused {
                         account(opcode)
-                        account(bytes[pc + 1])
+                        account(follower)
                         emit(fused)
                         pc += 2
                         continue
                     }
+                }
+                // Two SWAPs in a row, unless the second fuses better with its own follower.
+                if follower >= 0x90 && follower <= 0x9F && !swapFuses(pc + 1) {
+                    account(opcode)
+                    account(follower)
+                    emit(.swapSwap, a: index, b: Int(follower) - 0x8F)
+                    pc += 2
+                    continue
                 }
                 account(opcode)
                 emit(.swap, a: index)
@@ -620,493 +725,639 @@ extension EVM {
     }
 
     /// Tier 1: runs the fused dispatch schedule. Gas and stack bounds are checked once per
-    /// basic block; the instruction pointer, stack pointer and gas counter live in locals.
+    /// basic block; the instruction pointer, stack pointer, gas counter and the top stack word
+    /// live in locals.
+    ///
+    /// Top-of-stack caching: `top` holds the top word in registers and its home slot `sp[-1]`
+    /// is stale. A push first writes `top` to its home slot; a pop reloads `top` from the new
+    /// home slot. Before a slow-path helper reads the stack, `top` is flushed to `sp[-1]`.
     @inline(never)
     func runTier1(_ f: UnsafeMutablePointer<Frame>) -> Exit {
         let base = f.pointee.stackBase!
         var ip = f.pointee.ip!
         var sp = f.pointee.sp
         var gas = f.pointee.gas
+        // With an empty stack this reads the slack slot below the stack base.
+        var top = sp[-1]
 
         while true {
             // Straight-line dispatch. Every taken jump sets `ip` to the target block header and
             // breaks out to the shared block entry below, which saves one dispatch per jump.
             inner: while true {
-            let item = ip.pointee
-            switch item.op {
-            case .block:
-                gas &-= Int64(item.b)
-                let height = sp - base
-                if gas < 0 || height < Int(item.a) || height &+ Int(truncatingIfNeeded: item.imm) > Gas.stackLimit { return halt1(f) }
-            case .stop:
-                f.pointee.gas = gas
-                return .stop
-            case .invalid:
-                return halt1(f)
+                let item = ip.pointee
+                switch item.op {
+                case .block:
+                    gas &-= Int64(item.b)
+                    let height = sp - base
+                    if gas < 0 || height < Int(item.a) || height &+ Int(truncatingIfNeeded: item.imm) > Gas.stackLimit { return halt1(f) }
+                case .stop:
+                    f.pointee.gas = gas
+                    return .stop
+                case .invalid:
+                    return halt1(f)
 
-            case .add:
-                sp[-2] = sp[-1] &+ sp[-2]
-                sp -= 1
-            case .mul:
-                sp[-2] = sp[-1] &* sp[-2]
-                sp -= 1
-            case .sub:
-                sp[-2] = sp[-1] &- sp[-2]
-                sp -= 1
-            case .div:
-                sp[-2] = sp[-1] / sp[-2]
-                sp -= 1
-            case .sdiv:
-                sp[-2] = sp[-1].signedDivided(by: sp[-2])
-                sp -= 1
-            case .mod:
-                sp[-2] = sp[-1] % sp[-2]
-                sp -= 1
-            case .smod:
-                sp[-2] = sp[-1].signedRemainder(dividingBy: sp[-2])
-                sp -= 1
-            case .addmod:
-                sp[-3] = UInt256.addMod(sp[-1], sp[-2], sp[-3])
-                sp -= 2
-            case .mulmod:
-                sp[-3] = UInt256.mulMod(sp[-1], sp[-2], sp[-3])
-                sp -= 2
-            case .exp:
-                let exponent = sp[-2]
-                gas &-= expByteGas &* Int64(exponent.byteLength)
-                if gas < 0 { return halt1(f) }
-                sp[-2] = sp[-1].power(exponent)
-                sp -= 1
-            case .signextend:
-                sp[-2] = sp[-2].signExtend(sp[-1])
-                sp -= 1
-            case .lt:
-                sp[-2] = sp[-1] < sp[-2] ? .one : .zero
-                sp -= 1
-            case .gt:
-                sp[-2] = sp[-2] < sp[-1] ? .one : .zero
-                sp -= 1
-            case .slt:
-                sp[-2] = sp[-1].signedLessThan(sp[-2]) ? .one : .zero
-                sp -= 1
-            case .sgt:
-                sp[-2] = sp[-2].signedLessThan(sp[-1]) ? .one : .zero
-                sp -= 1
-            case .eq:
-                sp[-2] = sp[-1] == sp[-2] ? .one : .zero
-                sp -= 1
-            case .iszero:
-                sp[-1] = sp[-1].isZero ? .one : .zero
-            case .and:
-                sp[-2] = sp[-1] & sp[-2]
-                sp -= 1
-            case .or:
-                sp[-2] = sp[-1] | sp[-2]
-                sp -= 1
-            case .xor:
-                sp[-2] = sp[-1] ^ sp[-2]
-                sp -= 1
-            case .not:
-                sp[-1] = ~sp[-1]
-            case .byte:
-                sp[-2] = sp[-2].byte(sp[-1])
-                sp -= 1
-            case .shl:
-                sp[-2] = sp[-2].shl(sp[-1])
-                sp -= 1
-            case .shr:
-                sp[-2] = sp[-2].shr(sp[-1])
-                sp -= 1
-            case .sar:
-                sp[-2] = sp[-2].sar(sp[-1])
-                sp -= 1
-            case .clz:
-                sp[-1] = UInt256(UInt64(sp[-1].leadingZeroBitCount))
-            case .keccak:
-                gas = opKeccak(f, sp, gas)
-                if gas < 0 { return halt1(f) }
-                sp -= 1
+                case .add:
+                    top = top &+ sp[-2]
+                    sp -= 1
+                case .mul:
+                    top = top &* sp[-2]
+                    sp -= 1
+                case .sub:
+                    top = top &- sp[-2]
+                    sp -= 1
+                case .div:
+                    top = top / sp[-2]
+                    sp -= 1
+                case .sdiv:
+                    top = top.signedDivided(by: sp[-2])
+                    sp -= 1
+                case .mod:
+                    top = top % sp[-2]
+                    sp -= 1
+                case .smod:
+                    top = top.signedRemainder(dividingBy: sp[-2])
+                    sp -= 1
+                case .addmod:
+                    top = UInt256.addMod(top, sp[-2], sp[-3])
+                    sp -= 2
+                case .mulmod:
+                    top = UInt256.mulMod(top, sp[-2], sp[-3])
+                    sp -= 2
+                case .exp:
+                    let exponent = sp[-2]
+                    gas &-= expByteGas &* Int64(exponent.byteLength)
+                    if gas < 0 { return halt1(f) }
+                    top = top.power(exponent)
+                    sp -= 1
+                case .signextend:
+                    top = sp[-2].signExtend(top)
+                    sp -= 1
+                case .lt:
+                    top = top < sp[-2] ? .one : .zero
+                    sp -= 1
+                case .gt:
+                    top = sp[-2] < top ? .one : .zero
+                    sp -= 1
+                case .slt:
+                    top = top.signedLessThan(sp[-2]) ? .one : .zero
+                    sp -= 1
+                case .sgt:
+                    top = sp[-2].signedLessThan(top) ? .one : .zero
+                    sp -= 1
+                case .eq:
+                    top = top == sp[-2] ? .one : .zero
+                    sp -= 1
+                case .iszero:
+                    top = top.isZero ? .one : .zero
+                case .and:
+                    top = top & sp[-2]
+                    sp -= 1
+                case .or:
+                    top = top | sp[-2]
+                    sp -= 1
+                case .xor:
+                    top = top ^ sp[-2]
+                    sp -= 1
+                case .not:
+                    top = ~top
+                case .byte:
+                    top = sp[-2].byte(top)
+                    sp -= 1
+                case .shl:
+                    top = sp[-2].shl(top)
+                    sp -= 1
+                case .shr:
+                    top = sp[-2].shr(top)
+                    sp -= 1
+                case .sar:
+                    top = sp[-2].sar(top)
+                    sp -= 1
+                case .clz:
+                    top = UInt256(UInt64(top.leadingZeroBitCount))
+                case .keccak:
+                    sp[-1] = top
+                    gas = opKeccak(f, sp, gas)
+                    if gas < 0 { return halt1(f) }
+                    sp -= 1
+                    top = sp[-1]
 
-            case .address:
-                sp.pointee = f.pointee.address.word
-                sp += 1
-            case .balance:
-                gas = opBalance(sp, gas)
-                if gas < 0 { return halt1(f) }
-            case .origin:
-                sp.pointee = origin.word
-                sp += 1
-            case .caller:
-                sp.pointee = f.pointee.caller.word
-                sp += 1
-            case .callvalue:
-                sp.pointee = f.pointee.value
-                sp += 1
-            case .calldataload:
-                opCalldataLoad(f, sp)
-            case .calldatasize:
-                sp.pointee = UInt256(UInt64(f.pointee.inputLen))
-                sp += 1
-            case .calldatacopy:
-                gas = opCalldataCopy(f, sp, gas)
-                if gas < 0 { return halt1(f) }
-                sp -= 3
-            case .codesize:
-                sp.pointee = UInt256(UInt64(f.pointee.codeLen))
-                sp += 1
-            case .codecopy:
-                gas = opCodeCopy(f, sp, gas)
-                if gas < 0 { return halt1(f) }
-                sp -= 3
-            case .gasprice:
-                sp.pointee = gasPrice
-                sp += 1
-            case .extcodesize:
-                gas = opExtCodeSize(sp, gas)
-                if gas < 0 { return halt1(f) }
-            case .extcodecopy:
-                gas = opExtCodeCopy(f, sp, gas)
-                if gas < 0 { return halt1(f) }
-                sp -= 4
-            case .returndatasize:
-                sp.pointee = UInt256(UInt64(f.pointee.retLen))
-                sp += 1
-            case .returndatacopy:
-                gas = opReturnDataCopy(f, sp, gas)
-                if gas < 0 { return halt1(f) }
-                sp -= 3
-            case .extcodehash:
-                gas = opExtCodeHash(sp, gas)
-                if gas < 0 { return halt1(f) }
+                case .address:
+                    sp[-1] = top
+                    sp += 1
+                    top = f.pointee.address.word
+                case .balance:
+                    sp[-1] = top
+                    gas = opBalance(sp, gas)
+                    if gas < 0 { return halt1(f) }
+                    top = sp[-1]
+                case .origin:
+                    sp[-1] = top
+                    sp += 1
+                    top = origin.word
+                case .caller:
+                    sp[-1] = top
+                    sp += 1
+                    top = f.pointee.caller.word
+                case .callvalue:
+                    sp[-1] = top
+                    sp += 1
+                    top = f.pointee.value
+                case .calldataload:
+                    if top.fitsUInt64 && top.w0 &+ 32 <= UInt64(f.pointee.inputLen) && top.w0 < 0x7FFF_FFFF {
+                        top = UInt256(bigEndian: UnsafeRawPointer(f.pointee.input.unsafelyUnwrapped + Int(top.w0)))
+                    } else {
+                        sp[-1] = top
+                        opCalldataLoad(f, sp)
+                        top = sp[-1]
+                    }
+                case .calldatasize:
+                    sp[-1] = top
+                    sp += 1
+                    top = UInt256(UInt64(f.pointee.inputLen))
+                case .calldatacopy:
+                    sp[-1] = top
+                    gas = opCalldataCopy(f, sp, gas)
+                    if gas < 0 { return halt1(f) }
+                    sp -= 3
+                    top = sp[-1]
+                case .codesize:
+                    sp[-1] = top
+                    sp += 1
+                    top = UInt256(UInt64(f.pointee.codeLen))
+                case .codecopy:
+                    sp[-1] = top
+                    gas = opCodeCopy(f, sp, gas)
+                    if gas < 0 { return halt1(f) }
+                    sp -= 3
+                    top = sp[-1]
+                case .gasprice:
+                    sp[-1] = top
+                    sp += 1
+                    top = gasPrice
+                case .extcodesize:
+                    sp[-1] = top
+                    gas = opExtCodeSize(sp, gas)
+                    if gas < 0 { return halt1(f) }
+                    top = sp[-1]
+                case .extcodecopy:
+                    sp[-1] = top
+                    gas = opExtCodeCopy(f, sp, gas)
+                    if gas < 0 { return halt1(f) }
+                    sp -= 4
+                    top = sp[-1]
+                case .returndatasize:
+                    sp[-1] = top
+                    sp += 1
+                    top = UInt256(UInt64(f.pointee.retLen))
+                case .returndatacopy:
+                    sp[-1] = top
+                    gas = opReturnDataCopy(f, sp, gas)
+                    if gas < 0 { return halt1(f) }
+                    sp -= 3
+                    top = sp[-1]
+                case .extcodehash:
+                    sp[-1] = top
+                    gas = opExtCodeHash(sp, gas)
+                    if gas < 0 { return halt1(f) }
+                    top = sp[-1]
 
-            case .blockhash:
-                opBlockHash(sp)
-            case .coinbase:
-                sp.pointee = block.coinbase.word
-                sp += 1
-            case .timestamp:
-                sp.pointee = UInt256(block.timestamp)
-                sp += 1
-            case .number:
-                sp.pointee = UInt256(block.number)
-                sp += 1
-            case .prevrandao:
-                sp.pointee = block.prevrandao
-                sp += 1
-            case .gaslimit:
-                sp.pointee = UInt256(block.gasLimit)
-                sp += 1
-            case .chainid:
-                sp.pointee = block.chainId
-                sp += 1
-            case .selfbalance:
-                sp.pointee = opSelfBalance(f)
-                sp += 1
-            case .basefee:
-                sp.pointee = block.baseFee
-                sp += 1
-            case .blobhash:
-                opBlobHash(sp)
-            case .blobbasefee:
-                sp.pointee = block.blobBaseFee
-                sp += 1
+                case .blockhash:
+                    sp[-1] = top
+                    opBlockHash(sp)
+                    top = sp[-1]
+                case .coinbase:
+                    sp[-1] = top
+                    sp += 1
+                    top = block.coinbase.word
+                case .timestamp:
+                    sp[-1] = top
+                    sp += 1
+                    top = UInt256(block.timestamp)
+                case .number:
+                    sp[-1] = top
+                    sp += 1
+                    top = UInt256(block.number)
+                case .prevrandao:
+                    sp[-1] = top
+                    sp += 1
+                    top = block.prevrandao
+                case .gaslimit:
+                    sp[-1] = top
+                    sp += 1
+                    top = UInt256(block.gasLimit)
+                case .chainid:
+                    sp[-1] = top
+                    sp += 1
+                    top = block.chainId
+                case .selfbalance:
+                    sp[-1] = top
+                    sp += 1
+                    top = opSelfBalance(f)
+                case .basefee:
+                    sp[-1] = top
+                    sp += 1
+                    top = block.baseFee
+                case .blobhash:
+                    sp[-1] = top
+                    opBlobHash(sp)
+                    top = sp[-1]
+                case .blobbasefee:
+                    sp[-1] = top
+                    sp += 1
+                    top = block.blobBaseFee
 
-            case .pop:
-                sp -= 1
-            case .mload:
-                let offset = sp[-1]
-                gas = expandMemory(f, offset, fixed: 32, gas)
-                if gas < 0 { return halt1(f) }
-                sp[-1] = UInt256(bigEndian: UnsafeRawPointer(f.pointee.mem! + Int(offset.w0)))
-            case .mstore:
-                let offset = sp[-1]
-                gas = expandMemory(f, offset, fixed: 32, gas)
-                if gas < 0 { return halt1(f) }
-                sp[-2].storeBigEndian(UnsafeMutableRawPointer(f.pointee.mem! + Int(offset.w0)))
-                sp -= 2
-            case .mstore8:
-                let offset = sp[-1]
-                gas = expandMemory(f, offset, fixed: 1, gas)
-                if gas < 0 { return halt1(f) }
-                f.pointee.mem![Int(offset.w0)] = UInt8(truncatingIfNeeded: sp[-2].w0)
-                sp -= 2
-            case .sload:
-                gas = opSload(f, sp, gas)
-                if gas < 0 { return halt1(f) }
-            case .sstore:
-                gas = opSstore(f, sp, gas)
-                if gas < 0 { return halt1(f) }
-                sp -= 2
-            case .jump:
-                let target = sp[-1]
-                sp -= 1
-                if !target.fitsUInt64 || target.w0 >= UInt64(f.pointee.codeLen) { return halt1(f) }
-                let pc = Int(target.w0)
-                if f.pointee.codePtr[pc] != 0x5B { return halt1(f) }
-                guard let entry = f.pointee.schedule!._withUnsafeGuaranteedRef({ $0.lookup(pc) }) ?? blockEntry(f, pc) else { return halt1(f) }
-                ip = entry
-                break inner
-            case .jumpi:
-                let target = sp[-1]
-                let condition = sp[-2]
-                sp -= 2
-                if !condition.isZero {
+                case .pop:
+                    sp -= 1
+                    top = sp[-1]
+                case .mload:
+                    gas = expandMemory(f, top, fixed: 32, gas)
+                    if gas < 0 { return halt1(f) }
+                    top = UInt256(bigEndian: UnsafeRawPointer(f.pointee.mem.unsafelyUnwrapped + Int(top.w0)))
+                case .mstore:
+                    gas = expandMemory(f, top, fixed: 32, gas)
+                    if gas < 0 { return halt1(f) }
+                    sp[-2].storeBigEndian(UnsafeMutableRawPointer(f.pointee.mem.unsafelyUnwrapped + Int(top.w0)))
+                    sp -= 2
+                    top = sp[-1]
+                case .mstore8:
+                    gas = expandMemory(f, top, fixed: 1, gas)
+                    if gas < 0 { return halt1(f) }
+                    f.pointee.mem.unsafelyUnwrapped[Int(top.w0)] = UInt8(truncatingIfNeeded: sp[-2].w0)
+                    sp -= 2
+                    top = sp[-1]
+                case .sload:
+                    sp[-1] = top
+                    gas = opSload(f, sp, gas)
+                    if gas < 0 { return halt1(f) }
+                    top = sp[-1]
+                case .sstore:
+                    sp[-1] = top
+                    gas = opSstore(f, sp, gas)
+                    if gas < 0 { return halt1(f) }
+                    sp -= 2
+                    top = sp[-1]
+                case .jump:
+                    let target = top
+                    sp -= 1
+                    top = sp[-1]
                     if !target.fitsUInt64 || target.w0 >= UInt64(f.pointee.codeLen) { return halt1(f) }
                     let pc = Int(target.w0)
                     if f.pointee.codePtr[pc] != 0x5B { return halt1(f) }
-                    guard let entry = f.pointee.schedule!._withUnsafeGuaranteedRef({ $0.lookup(pc) }) ?? blockEntry(f, pc) else { return halt1(f) }
+                    guard let entry = f.pointee.schedule.unsafelyUnwrapped._withUnsafeGuaranteedRef({ $0.lookup(pc) }) ?? blockEntry(f, pc) else { return halt1(f) }
                     ip = entry
                     break inner
-                }
-            case .msize:
-                sp.pointee = UInt256(UInt64(f.pointee.memSize))
-                sp += 1
-            case .gas:
-                sp.pointee = UInt256(UInt64(gas))
-                sp += 1
-            case .tload:
-                opTload(f, sp)
-            case .tstore:
-                gas = opTstore(f, sp, gas)
-                if gas < 0 { return halt1(f) }
-                sp -= 2
-            case .mcopy:
-                gas = opMcopy(f, sp, gas)
-                if gas < 0 { return halt1(f) }
-                sp -= 3
-            case .push0:
-                sp.pointee = .zero
-                sp += 1
-            case .pushSmall:
-                sp.pointee = UInt256(item.imm)
-                sp += 1
-            case .pushBig:
-                sp.pointee = UnsafeRawPointer(ip + 1).load(as: UInt256.self)
-                sp += 1
-                ip += 2
-            case .dup:
-                sp.pointee = sp[-Int(item.a)]
-                sp += 1
-            case .swap:
-                let n = Int(item.a)
-                let top = sp[-1]
-                sp[-1] = sp[-1 &- n]
-                sp[-1 &- n] = top
-            case .log:
-                let topics = Int(item.a)
-                gas = opLog(f, sp, gas, topics)
-                if gas < 0 { return halt1(f) }
-                sp -= 2 + topics
-
-            case .create, .create2:
-                f.pointee.ip = ip + 1
-                let status = opCreate(f, sp, gas, item.op == .create2)
-                if status == 1 { return halt1(f) }
-                sp -= item.op == .create2 ? 3 : 2
-                gas = f.pointee.gas
-                if status == 2 {
-                    f.pointee.sp = sp
-                    return .call
-                }
-            case .call, .callcode:
-                f.pointee.ip = ip + 1
-                let status = opCall(f, sp, gas, item.op == .call ? 0xF1 : 0xF2)
-                if status == 1 { return halt1(f) }
-                sp -= 6
-                gas = f.pointee.gas
-                if status == 2 {
-                    f.pointee.sp = sp
-                    return .call
-                }
-            case .delegatecall, .staticcall:
-                f.pointee.ip = ip + 1
-                let status = opCall(f, sp, gas, item.op == .delegatecall ? 0xF4 : 0xFA)
-                if status == 1 { return halt1(f) }
-                sp -= 5
-                gas = f.pointee.gas
-                if status == 2 {
-                    f.pointee.sp = sp
-                    return .call
-                }
-            case .ret, .revert:
-                let offset = sp[-1]
-                let size = sp[-2]
-                gas = expandMemory(f, offset, size, gas)
-                if gas < 0 { return halt1(f) }
-                f.pointee.outSize = Int(size.w0)
-                f.pointee.outOffset = size.isZero ? 0 : Int(offset.w0)
-                f.pointee.gas = gas
-                return item.op == .ret ? .ret : .revert
-            case .selfdestruct:
-                gas = opSelfdestruct(f, sp, gas)
-                if gas < 0 { return halt1(f) }
-                f.pointee.gas = gas
-                return .stop
-
-            case .jumpStatic:
-                var target = item.imm
-                if item.a == 0 {
-                    target = linkJump(f, ip)
-                    if target == 0 { return halt1(f) }
-                }
-                ip = UnsafeMutablePointer<DispatchItem>(bitPattern: UInt(truncatingIfNeeded: target)).unsafelyUnwrapped
-                break inner
-            case .jumpiStatic:
-                sp -= 1
-                if !sp.pointee.isZero {
-                    var target = item.imm
-                    if item.a == 0 {
-                        target = linkJump(f, ip)
-                        if target == 0 { return halt1(f) }
+                case .jumpi:
+                    let target = top
+                    let condition = sp[-2]
+                    sp -= 2
+                    top = sp[-1]
+                    if !condition.isZero {
+                        if !target.fitsUInt64 || target.w0 >= UInt64(f.pointee.codeLen) { return halt1(f) }
+                        let pc = Int(target.w0)
+                        if f.pointee.codePtr[pc] != 0x5B { return halt1(f) }
+                        guard let entry = f.pointee.schedule.unsafelyUnwrapped._withUnsafeGuaranteedRef({ $0.lookup(pc) }) ?? blockEntry(f, pc) else { return halt1(f) }
+                        ip = entry
+                        break inner
                     }
-                    ip = UnsafeMutablePointer<DispatchItem>(bitPattern: UInt(truncatingIfNeeded: target)).unsafelyUnwrapped
-                    break inner
-                }
-            case .jumpiInvalid:
-                sp -= 1
-                if !sp.pointee.isZero { return halt1(f) }
-            case .goto:
-                ip = UnsafeMutablePointer<DispatchItem>(bitPattern: UInt(truncatingIfNeeded: item.imm)).unsafelyUnwrapped
-                break inner
-
-            case .addImm:
-                sp[-1] = sp[-1] &+ UInt256(item.imm)
-            case .subImm:
-                sp[-1] = UInt256(item.imm) &- sp[-1]
-            case .mulImm:
-                sp[-1] = UInt256(item.imm) &* sp[-1]
-            case .divImm:
-                sp[-1] = UInt256(item.imm) / sp[-1]
-            case .andImm:
-                sp[-1] = UInt256(sp[-1].w0 & item.imm)
-            case .orImm:
-                sp[-1].w0 |= item.imm
-            case .xorImm:
-                sp[-1].w0 ^= item.imm
-            case .shlImm:
-                sp[-1] = sp[-1].shiftedLeft(Int(item.imm))
-            case .shrImm:
-                sp[-1] = sp[-1].shiftedRight(Int(item.imm))
-            case .addBig:
-                sp[-1] = sp[-1] &+ UnsafeRawPointer(ip + 1).load(as: UInt256.self)
-                ip += 2
-            case .subBig:
-                sp[-1] = UnsafeRawPointer(ip + 1).load(as: UInt256.self) &- sp[-1]
-                ip += 2
-            case .mulBig:
-                sp[-1] = UnsafeRawPointer(ip + 1).load(as: UInt256.self) &* sp[-1]
-                ip += 2
-            case .divBig:
-                sp[-1] = UnsafeRawPointer(ip + 1).load(as: UInt256.self) / sp[-1]
-                ip += 2
-            case .andBig:
-                sp[-1] = sp[-1] & UnsafeRawPointer(ip + 1).load(as: UInt256.self)
-                ip += 2
-            case .orBig:
-                sp[-1] = sp[-1] | UnsafeRawPointer(ip + 1).load(as: UInt256.self)
-                ip += 2
-            case .xorBig:
-                sp[-1] = sp[-1] ^ UnsafeRawPointer(ip + 1).load(as: UInt256.self)
-                ip += 2
-            case .andMask160:
-                sp[-1].w2 &= 0xFFFF_FFFF
-                sp[-1].w3 = 0
-
-            case .iszeroJumpi:
-                sp -= 1
-                if sp.pointee.isZero {
-                    var target = item.imm
-                    if item.a == 0 {
-                        target = linkJump(f, ip)
-                        if target == 0 { return halt1(f) }
-                    }
-                    ip = UnsafeMutablePointer<DispatchItem>(bitPattern: UInt(truncatingIfNeeded: target)).unsafelyUnwrapped
-                    break inner
-                }
-            case .eqJumpi:
-                sp -= 2
-                if sp[1] == sp[0] {
-                    var target = item.imm
-                    if item.a == 0 {
-                        target = linkJump(f, ip)
-                        if target == 0 { return halt1(f) }
-                    }
-                    ip = UnsafeMutablePointer<DispatchItem>(bitPattern: UInt(truncatingIfNeeded: target)).unsafelyUnwrapped
-                    break inner
-                }
-            case .ltJumpi:
-                sp -= 2
-                if sp[1] < sp[0] {
-                    var target = item.imm
-                    if item.a == 0 {
-                        target = linkJump(f, ip)
-                        if target == 0 { return halt1(f) }
-                    }
-                    ip = UnsafeMutablePointer<DispatchItem>(bitPattern: UInt(truncatingIfNeeded: target)).unsafelyUnwrapped
-                    break inner
-                }
-            case .gtJumpi:
-                sp -= 2
-                if sp[0] < sp[1] {
-                    var target = item.imm
-                    if item.a == 0 {
-                        target = linkJump(f, ip)
-                        if target == 0 { return halt1(f) }
-                    }
-                    ip = UnsafeMutablePointer<DispatchItem>(bitPattern: UInt(truncatingIfNeeded: target)).unsafelyUnwrapped
-                    break inner
-                }
-
-            case .dup2Mstore:
-                // DUP2 MSTORE: store the top value at the offset below it, keep the offset.
-                let offset = sp[-2]
-                gas = expandMemory(f, offset, fixed: 32, gas)
-                if gas < 0 { return halt1(f) }
-                sp[-1].storeBigEndian(UnsafeMutableRawPointer(f.pointee.mem! + Int(offset.w0)))
-                sp -= 1
-            case .swap1Sub:
-                sp[-2] = sp[-2] &- sp[-1]
-                sp -= 1
-            case .swap1Div:
-                sp[-2] = sp[-2] / sp[-1]
-                sp -= 1
-            case .swap1Pop:
-                sp[-2] = sp[-1]
-                sp -= 1
-            case .dupAdd:
-                sp[-1] = sp[-Int(item.a)] &+ sp[-1]
-            case .dupSub:
-                sp[-1] = sp[-Int(item.a)] &- sp[-1]
-            case .dupMul:
-                sp[-1] = sp[-Int(item.a)] &* sp[-1]
-            case .dupLt:
-                sp[-1] = sp[-Int(item.a)] < sp[-1] ? .one : .zero
-            case .dupGt:
-                sp[-1] = sp[-1] < sp[-Int(item.a)] ? .one : .zero
-            case .dupEq:
-                sp[-1] = sp[-Int(item.a)] == sp[-1] ? .one : .zero
-            case .dupAnd:
-                sp[-1] = sp[-Int(item.a)] & sp[-1]
-            case .popN:
-                sp -= Int(item.imm)
-            case .mloadImm:
-                let end = Int(item.imm) &+ 32
-                if end > f.pointee.memSize {
-                    gas = growMemory(f, end, gas)
+                case .msize:
+                    sp[-1] = top
+                    sp += 1
+                    top = UInt256(UInt64(f.pointee.memSize))
+                case .gas:
+                    sp[-1] = top
+                    sp += 1
+                    top = UInt256(UInt64(gas))
+                case .tload:
+                    sp[-1] = top
+                    opTload(f, sp)
+                    top = sp[-1]
+                case .tstore:
+                    sp[-1] = top
+                    gas = opTstore(f, sp, gas)
                     if gas < 0 { return halt1(f) }
-                }
-                sp.pointee = UInt256(bigEndian: UnsafeRawPointer(f.pointee.mem! + Int(item.imm)))
-                sp += 1
-            case .mstoreImm:
-                let end = Int(item.imm) &+ 32
-                if end > f.pointee.memSize {
-                    gas = growMemory(f, end, gas)
+                    sp -= 2
+                    top = sp[-1]
+                case .mcopy:
+                    sp[-1] = top
+                    gas = opMcopy(f, sp, gas)
                     if gas < 0 { return halt1(f) }
+                    sp -= 3
+                    top = sp[-1]
+                case .push0:
+                    sp[-1] = top
+                    sp += 1
+                    top = .zero
+                case .pushSmall:
+                    sp[-1] = top
+                    sp += 1
+                    top = UInt256(item.imm)
+                case .pushBig:
+                    sp[-1] = top
+                    sp += 1
+                    top = UnsafeRawPointer(ip + 1).load(as: UInt256.self)
+                    ip += 2
+                case .push2:
+                    sp[-1] = top
+                    sp[0] = UInt256(item.imm)
+                    sp += 2
+                    top = UInt256(UInt64(item.b))
+                case .dup:
+                    sp[-1] = top
+                    top = sp[-Int(item.a)]
+                    sp += 1
+                case .dupDup:
+                    // DUPa DUPb: the second index counts from the stack after the first push.
+                    sp[-1] = top
+                    sp[0] = sp[-Int(item.a)]
+                    top = sp[1 &- Int(item.b)]
+                    sp += 2
+                case .swap:
+                    let n = Int(item.a)
+                    let lower = sp[-1 &- n]
+                    sp[-1 &- n] = top
+                    top = lower
+                case .swapSwap:
+                    let first = sp[-1 &- Int(item.a)]
+                    sp[-1 &- Int(item.a)] = top
+                    let second = sp[-1 &- Int(item.b)]
+                    sp[-1 &- Int(item.b)] = first
+                    top = second
+                case .swapPop:
+                    // SWAPn POP: the top word replaces the word n below it.
+                    sp[-1 &- Int(item.a)] = top
+                    sp -= 1
+                    top = sp[-1]
+                case .log:
+                    let topics = Int(item.a)
+                    sp[-1] = top
+                    gas = opLog(f, sp, gas, topics)
+                    if gas < 0 { return halt1(f) }
+                    sp -= 2 + topics
+                    top = sp[-1]
+
+                case .create, .create2:
+                    sp[-1] = top
+                    f.pointee.ip = ip + 1
+                    let status = opCreate(f, sp, gas, item.op == .create2)
+                    if status == 1 { return halt1(f) }
+                    sp -= item.op == .create2 ? 3 : 2
+                    gas = f.pointee.gas
+                    if status == 2 {
+                        f.pointee.sp = sp
+                        return .call
+                    }
+                    top = sp[-1]
+                case .call, .callcode:
+                    sp[-1] = top
+                    f.pointee.ip = ip + 1
+                    let status = opCall(f, sp, gas, item.op == .call ? 0xF1 : 0xF2)
+                    if status == 1 { return halt1(f) }
+                    sp -= 6
+                    gas = f.pointee.gas
+                    if status == 2 {
+                        f.pointee.sp = sp
+                        return .call
+                    }
+                    top = sp[-1]
+                case .delegatecall, .staticcall:
+                    sp[-1] = top
+                    f.pointee.ip = ip + 1
+                    let status = opCall(f, sp, gas, item.op == .delegatecall ? 0xF4 : 0xFA)
+                    if status == 1 { return halt1(f) }
+                    sp -= 5
+                    gas = f.pointee.gas
+                    if status == 2 {
+                        f.pointee.sp = sp
+                        return .call
+                    }
+                    top = sp[-1]
+                case .ret, .revert:
+                    let size = sp[-2]
+                    gas = expandMemory(f, top, size, gas)
+                    if gas < 0 { return halt1(f) }
+                    f.pointee.outSize = Int(size.w0)
+                    f.pointee.outOffset = size.isZero ? 0 : Int(top.w0)
+                    f.pointee.gas = gas
+                    return item.op == .ret ? .ret : .revert
+                case .selfdestruct:
+                    sp[-1] = top
+                    gas = opSelfdestruct(f, sp, gas)
+                    if gas < 0 { return halt1(f) }
+                    f.pointee.gas = gas
+                    return .stop
+
+                case .jumpStatic:
+                    var target = item.imm
+                    if item.a == 0 {
+                        target = linkJump(f, ip)
+                        if target == 0 { return halt1(f) }
+                    }
+                    ip = UnsafeMutablePointer<DispatchItem>(bitPattern: UInt(truncatingIfNeeded: target)).unsafelyUnwrapped
+                    break inner
+                case .jumpiStatic:
+                    let condition = top
+                    sp -= 1
+                    top = sp[-1]
+                    if !condition.isZero {
+                        var target = item.imm
+                        if item.a == 0 {
+                            target = linkJump(f, ip)
+                            if target == 0 { return halt1(f) }
+                        }
+                        ip = UnsafeMutablePointer<DispatchItem>(bitPattern: UInt(truncatingIfNeeded: target)).unsafelyUnwrapped
+                        break inner
+                    }
+                case .jumpiInvalid:
+                    let condition = top
+                    sp -= 1
+                    top = sp[-1]
+                    if !condition.isZero { return halt1(f) }
+                case .goto:
+                    ip = UnsafeMutablePointer<DispatchItem>(bitPattern: UInt(truncatingIfNeeded: item.imm)).unsafelyUnwrapped
+                    break inner
+
+                case .addImm:
+                    top = top &+ UInt256(item.imm)
+                case .subImm:
+                    top = UInt256(item.imm) &- top
+                case .subTopImm:
+                    top = top &- UInt256(item.imm)
+                case .mulImm:
+                    top = UInt256(item.imm) &* top
+                case .divImm:
+                    top = UInt256(item.imm) / top
+                case .divTopImm:
+                    top = top / UInt256(item.imm)
+                case .andImm:
+                    top = UInt256(top.w0 & item.imm)
+                case .orImm:
+                    top.w0 |= item.imm
+                case .xorImm:
+                    top.w0 ^= item.imm
+                case .shlImm:
+                    top = top.shiftedLeft(Int(truncatingIfNeeded: item.imm))
+                case .shrImm:
+                    top = top.shiftedRight(Int(truncatingIfNeeded: item.imm))
+                case .addBig:
+                    top = top &+ UnsafeRawPointer(ip + 1).load(as: UInt256.self)
+                    ip += 2
+                case .subBig:
+                    top = UnsafeRawPointer(ip + 1).load(as: UInt256.self) &- top
+                    ip += 2
+                case .mulBig:
+                    top = UnsafeRawPointer(ip + 1).load(as: UInt256.self) &* top
+                    ip += 2
+                case .divBig:
+                    top = UnsafeRawPointer(ip + 1).load(as: UInt256.self) / top
+                    ip += 2
+                case .andBig:
+                    top = top & UnsafeRawPointer(ip + 1).load(as: UInt256.self)
+                    ip += 2
+                case .orBig:
+                    top = top | UnsafeRawPointer(ip + 1).load(as: UInt256.self)
+                    ip += 2
+                case .xorBig:
+                    top = top ^ UnsafeRawPointer(ip + 1).load(as: UInt256.self)
+                    ip += 2
+                case .andMask160:
+                    top.w2 &= 0xFFFF_FFFF
+                    top.w3 = 0
+
+                case .iszeroJumpi:
+                    let condition = top
+                    sp -= 1
+                    top = sp[-1]
+                    if condition.isZero {
+                        var target = item.imm
+                        if item.a == 0 {
+                            target = linkJump(f, ip)
+                            if target == 0 { return halt1(f) }
+                        }
+                        ip = UnsafeMutablePointer<DispatchItem>(bitPattern: UInt(truncatingIfNeeded: target)).unsafelyUnwrapped
+                        break inner
+                    }
+                case .eqJumpi:
+                    let taken = top == sp[-2]
+                    sp -= 2
+                    top = sp[-1]
+                    if taken {
+                        var target = item.imm
+                        if item.a == 0 {
+                            target = linkJump(f, ip)
+                            if target == 0 { return halt1(f) }
+                        }
+                        ip = UnsafeMutablePointer<DispatchItem>(bitPattern: UInt(truncatingIfNeeded: target)).unsafelyUnwrapped
+                        break inner
+                    }
+                case .ltJumpi:
+                    let taken = top < sp[-2]
+                    sp -= 2
+                    top = sp[-1]
+                    if taken {
+                        var target = item.imm
+                        if item.a == 0 {
+                            target = linkJump(f, ip)
+                            if target == 0 { return halt1(f) }
+                        }
+                        ip = UnsafeMutablePointer<DispatchItem>(bitPattern: UInt(truncatingIfNeeded: target)).unsafelyUnwrapped
+                        break inner
+                    }
+                case .gtJumpi:
+                    let taken = sp[-2] < top
+                    sp -= 2
+                    top = sp[-1]
+                    if taken {
+                        var target = item.imm
+                        if item.a == 0 {
+                            target = linkJump(f, ip)
+                            if target == 0 { return halt1(f) }
+                        }
+                        ip = UnsafeMutablePointer<DispatchItem>(bitPattern: UInt(truncatingIfNeeded: target)).unsafelyUnwrapped
+                        break inner
+                    }
+                case .dupIszeroJumpi:
+                    // DUPn ISZERO PUSH JUMPI: branch on a stack word without consuming it.
+                    sp[-1] = top
+                    if sp[-Int(item.b)].isZero {
+                        var target = item.imm
+                        if item.a == 0 {
+                            target = linkJump(f, ip)
+                            if target == 0 { return halt1(f) }
+                        }
+                        ip = UnsafeMutablePointer<DispatchItem>(bitPattern: UInt(truncatingIfNeeded: target)).unsafelyUnwrapped
+                        break inner
+                    }
+                case .dupJumpi:
+                    // DUPn PUSH JUMPI.
+                    sp[-1] = top
+                    if !sp[-Int(item.b)].isZero {
+                        var target = item.imm
+                        if item.a == 0 {
+                            target = linkJump(f, ip)
+                            if target == 0 { return halt1(f) }
+                        }
+                        ip = UnsafeMutablePointer<DispatchItem>(bitPattern: UInt(truncatingIfNeeded: target)).unsafelyUnwrapped
+                        break inner
+                    }
+
+                case .dup2Mstore:
+                    // DUP2 MSTORE: store the top word at the offset below it; the offset stays.
+                    let offset = sp[-2]
+                    gas = expandMemory(f, offset, fixed: 32, gas)
+                    if gas < 0 { return halt1(f) }
+                    top.storeBigEndian(UnsafeMutableRawPointer(f.pointee.mem.unsafelyUnwrapped + Int(offset.w0)))
+                    sp -= 1
+                    top = offset
+                case .swap1Sub:
+                    top = sp[-2] &- top
+                    sp -= 1
+                case .swap1Div:
+                    top = sp[-2] / top
+                    sp -= 1
+                case .dupAdd:
+                    sp[-1] = top
+                    top = sp[-Int(item.a)] &+ top
+                case .dupSub:
+                    sp[-1] = top
+                    top = sp[-Int(item.a)] &- top
+                case .dupMul:
+                    sp[-1] = top
+                    top = sp[-Int(item.a)] &* top
+                case .dupLt:
+                    sp[-1] = top
+                    top = sp[-Int(item.a)] < top ? .one : .zero
+                case .dupGt:
+                    sp[-1] = top
+                    top = top < sp[-Int(item.a)] ? .one : .zero
+                case .dupEq:
+                    sp[-1] = top
+                    top = sp[-Int(item.a)] == top ? .one : .zero
+                case .dupAnd:
+                    sp[-1] = top
+                    top = sp[-Int(item.a)] & top
+                case .popN:
+                    sp -= Int(truncatingIfNeeded: item.imm)
+                    top = sp[-1]
+                case .mloadImm:
+                    let end = Int(truncatingIfNeeded: item.imm) &+ 32
+                    if end > f.pointee.memSize {
+                        gas = growMemory(f, end, gas)
+                        if gas < 0 { return halt1(f) }
+                    }
+                    sp[-1] = top
+                    sp += 1
+                    top = UInt256(bigEndian: UnsafeRawPointer(f.pointee.mem.unsafelyUnwrapped + Int(truncatingIfNeeded: item.imm)))
+                case .mstoreImm:
+                    let end = Int(truncatingIfNeeded: item.imm) &+ 32
+                    if end > f.pointee.memSize {
+                        gas = growMemory(f, end, gas)
+                        if gas < 0 { return halt1(f) }
+                    }
+                    top.storeBigEndian(UnsafeMutableRawPointer(f.pointee.mem.unsafelyUnwrapped + Int(truncatingIfNeeded: item.imm)))
+                    sp -= 1
+                    top = sp[-1]
                 }
-                sp[-1].storeBigEndian(UnsafeMutableRawPointer(f.pointee.mem! + Int(item.imm)))
-                sp -= 1
-            }
-            ip += 1
+                ip += 1
             }
             // Block entry after a taken jump: charge the block and check its stack bounds.
             let header = ip.pointee

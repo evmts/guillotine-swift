@@ -180,7 +180,7 @@ public final class EVM {
     deinit {
         var i = 0
         while i < framesReady {
-            frames[i].stackBase?.deallocate()
+            if let stack = frames[i].stackBase { (stack - 1).deallocate() }
             frames[i].mem?.deallocate()
             frames[i].retBuf?.deallocate()
             i += 1
@@ -287,7 +287,10 @@ public final class EVM {
     func prepareFrame(_ depth: Int) {
         while framesReady <= depth {
             (frames + framesReady).initialize(to: Frame.empty())
-            frames[framesReady].stackBase = UnsafeMutablePointer<UInt256>.allocate(capacity: Gas.stackLimit + 8)
+            // One slack slot below the base: Tier 1 flushes its cached top word to `sp[-1]` even when the stack is empty.
+            let slab = UnsafeMutablePointer<UInt256>.allocate(capacity: Gas.stackLimit + 9)
+            slab.initialize(to: .zero)
+            frames[framesReady].stackBase = slab + 1
             framesReady += 1
         }
     }

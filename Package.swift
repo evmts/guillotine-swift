@@ -11,7 +11,13 @@ let swiftCpuFlags: [String] = []
 #endif
 
 let swiftFlags: [SwiftSetting] = [
-    .unsafeFlags(["-cross-module-optimization", "-enforce-exclusivity=unchecked"] + swiftCpuFlags, .when(configuration: .release)),
+    .unsafeFlags(
+        [
+            "-cross-module-optimization", "-enforce-exclusivity=unchecked",
+            // Let LLVM tail-duplicate the interpreter's dispatch block into every handler
+            // (threaded dispatch); the default limits stop at 16 predecessors.
+            "-Xllvm", "-tail-dup-pred-size=4096", "-Xllvm", "-tail-dup-succ-size=4096",
+        ] + swiftCpuFlags, .when(configuration: .release)),
 ]
 
 let package = Package(

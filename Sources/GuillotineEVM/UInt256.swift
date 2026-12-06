@@ -154,50 +154,48 @@ public struct UInt256: Equatable, Hashable, Sendable {
 
     // MARK: Addition and subtraction
 
+    // The halves as 128-bit integers: LLVM lowers 128-bit add, subtract and compare to
+    // branch-free ADD/ADC, SUB/SBB and CMP/SBB chains.
+    @inline(__always)
+    var low128: UInt128 { UInt128(truncatingIfNeeded: w0) | (UInt128(truncatingIfNeeded: w1) << 64) }
+    @inline(__always)
+    var high128: UInt128 { UInt128(truncatingIfNeeded: w2) | (UInt128(truncatingIfNeeded: w3) << 64) }
+
+    @inline(__always)
+    init(low: UInt128, high: UInt128) {
+        self.init(
+            UInt64(truncatingIfNeeded: low), UInt64(truncatingIfNeeded: low >> 64),
+            UInt64(truncatingIfNeeded: high), UInt64(truncatingIfNeeded: high >> 64))
+    }
+
     @inline(__always)
     public static func &+ (a: UInt256, b: UInt256) -> UInt256 {
-        let (r0, c0) = a.w0.addingReportingOverflow(b.w0)
-        let (t1, c1a) = a.w1.addingReportingOverflow(b.w1)
-        let (r1, c1b) = t1.addingReportingOverflow(c0 ? 1 : 0)
-        let (t2, c2a) = a.w2.addingReportingOverflow(b.w2)
-        let (r2, c2b) = t2.addingReportingOverflow((c1a || c1b) ? 1 : 0)
-        let r3 = a.w3 &+ b.w3 &+ ((c2a || c2b) ? 1 : 0)
-        return UInt256(r0, r1, r2, r3)
+        let (low, carry) = a.low128.addingReportingOverflow(b.low128)
+        let high = a.high128 &+ b.high128 &+ (carry ? 1 : 0)
+        return UInt256(low: low, high: high)
     }
 
     @inline(__always)
     public func addingReportingOverflow(_ b: UInt256) -> (UInt256, Bool) {
-        let (r0, c0) = w0.addingReportingOverflow(b.w0)
-        let (t1, c1a) = w1.addingReportingOverflow(b.w1)
-        let (r1, c1b) = t1.addingReportingOverflow(c0 ? 1 : 0)
-        let (t2, c2a) = w2.addingReportingOverflow(b.w2)
-        let (r2, c2b) = t2.addingReportingOverflow((c1a || c1b) ? 1 : 0)
-        let (t3, c3a) = w3.addingReportingOverflow(b.w3)
-        let (r3, c3b) = t3.addingReportingOverflow((c2a || c2b) ? 1 : 0)
-        return (UInt256(r0, r1, r2, r3), c3a || c3b)
+        let (low, carry) = low128.addingReportingOverflow(b.low128)
+        let (partial, overflow1) = high128.addingReportingOverflow(b.high128)
+        let (high, overflow2) = partial.addingReportingOverflow(carry ? 1 : 0)
+        return (UInt256(low: low, high: high), overflow1 != overflow2)
     }
 
     @inline(__always)
     public static func &- (a: UInt256, b: UInt256) -> UInt256 {
-        let (r0, c0) = a.w0.subtractingReportingOverflow(b.w0)
-        let (t1, c1a) = a.w1.subtractingReportingOverflow(b.w1)
-        let (r1, c1b) = t1.subtractingReportingOverflow(c0 ? 1 : 0)
-        let (t2, c2a) = a.w2.subtractingReportingOverflow(b.w2)
-        let (r2, c2b) = t2.subtractingReportingOverflow((c1a || c1b) ? 1 : 0)
-        let r3 = a.w3 &- b.w3 &- ((c2a || c2b) ? 1 : 0)
-        return UInt256(r0, r1, r2, r3)
+        let (low, borrow) = a.low128.subtractingReportingOverflow(b.low128)
+        let high = a.high128 &- b.high128 &- (borrow ? 1 : 0)
+        return UInt256(low: low, high: high)
     }
 
     @inline(__always)
     public func subtractingReportingOverflow(_ b: UInt256) -> (UInt256, Bool) {
-        let (r0, c0) = w0.subtractingReportingOverflow(b.w0)
-        let (t1, c1a) = w1.subtractingReportingOverflow(b.w1)
-        let (r1, c1b) = t1.subtractingReportingOverflow(c0 ? 1 : 0)
-        let (t2, c2a) = w2.subtractingReportingOverflow(b.w2)
-        let (r2, c2b) = t2.subtractingReportingOverflow((c1a || c1b) ? 1 : 0)
-        let (t3, c3a) = w3.subtractingReportingOverflow(b.w3)
-        let (r3, c3b) = t3.subtractingReportingOverflow((c2a || c2b) ? 1 : 0)
-        return (UInt256(r0, r1, r2, r3), c3a || c3b)
+        let (low, borrow) = low128.subtractingReportingOverflow(b.low128)
+        let (partial, overflow1) = high128.subtractingReportingOverflow(b.high128)
+        let (high, overflow2) = partial.subtractingReportingOverflow(borrow ? 1 : 0)
+        return (UInt256(low: low, high: high), overflow1 != overflow2)
     }
 
     @inline(__always)
@@ -206,11 +204,17 @@ public struct UInt256: Equatable, Hashable, Sendable {
     // MARK: Comparison
 
     @inline(__always)
+    public static func == (a: UInt256, b: UInt256) -> Bool {
+        ((a.w0 ^ b.w0) | (a.w1 ^ b.w1) | (a.w2 ^ b.w2) | (a.w3 ^ b.w3)) == 0
+    }
+
+    @inline(__always)
     public static func < (a: UInt256, b: UInt256) -> Bool {
-        if a.w3 != b.w3 { return a.w3 < b.w3 }
-        if a.w2 != b.w2 { return a.w2 < b.w2 }
-        if a.w1 != b.w1 { return a.w1 < b.w1 }
-        return a.w0 < b.w0
+        // The borrow out of a - b.
+        let borrow = a.low128 < b.low128
+        let (partial, overflow1) = a.high128.subtractingReportingOverflow(b.high128)
+        let (_, overflow2) = partial.subtractingReportingOverflow(borrow ? 1 : 0)
+        return overflow1 != overflow2
     }
 
     @inline(__always)
@@ -223,10 +227,9 @@ public struct UInt256: Equatable, Hashable, Sendable {
     /// Two's-complement signed less-than.
     @inline(__always)
     public func signedLessThan(_ b: UInt256) -> Bool {
-        let sa = isNegative
-        let sb = b.isNegative
-        if sa != sb { return sa }
-        return self < b
+        // Flipping the sign bits maps signed order onto unsigned order.
+        let bias = UInt256(0, 0, 0, 0x8000_0000_0000_0000)
+        return (self ^ bias) < (b ^ bias)
     }
 
     // MARK: Bitwise
