@@ -16,13 +16,15 @@ Build a complete, production-grade, ultra-fast open-source **Swift 6 (6.4.3)** i
      - Every precompile (`0x01`–`0x0a`, BLS12-381 `0x0b`–`0x11`, `0x100` `P256VERIFY`) via a thin C-interop target (`Sources/CEvmDeps`) wrapping `/opt/evm-deps` (`libsecp256k1`, `libblst`, `libckzg`, `libmcl`, `libyyjson`) + `libgmp` + `libcrypto`!
 3. Optimize relentlessly using Swift 6 best practices, bytecode analysis, superinstruction fusion, profiling, and cross-EVM benchmarking against Zig Guillotine (`guillotine-compare`).
 
-## HARD RULE: Cloudflare Only — ZERO Local Builds or EEST Downloads!
-- **NEVER** run `swift build` or `swift test` locally or download EEST fixtures onto this Mac. Keep this local workspace source-only (<5 MB).
-- **ALWAYS** run builds, unit tests, EEST runs, and benchmarks inside Cloudflare Containers via `./scripts/cf_run.sh`:
-  - Build & unit test: `./scripts/cf_run.sh "swift build -c release && swift test"`
-  - Run EEST (`66,652` cases at `$EEST_DIR`): `NEED_EEST=1 USE_BUILD_CACHE=1 SAVE_BUILD_CACHE=1 ./scripts/cf_run.sh ".build/release/guillotine-swift-eest --dir \$EEST_DIR --threads 4"`
-  - Run 45-workload cross-EVM benchmark vs Zig Guillotine: `NEED_BENCH=1 USE_BUILD_CACHE=1 ./scripts/cf_run.sh "..."`
-- Available inside Cloudflare:
+## Benchmark Focus: macOS Only (Apple Silicon / Darwin ARM64)
+- **Benchmarks for `guillotine-swift` focus exclusively on macOS (Apple Silicon / Darwin ARM64).** Do NOT treat Linux x86-64 / Cloudflare Linux containers as the benchmark target for the Swift EVM.
+- Build macOS static crypto deps outside the repo once (`$HOME/.cache/guillotine-swift/evm-deps-macos`) and run native macOS Swift builds, unit tests, and 45-workload cross-EVM comparisons via:
+  - `./scripts/build_macos_deps.sh`
+  - `./scripts/bench_macos.sh --rounds 3` (compiles into `/tmp/guillotine-swift-macos-build` so the local repo stays clean and source-only, runs `swift test`, and benchmarks natively against macOS ARM64 Zig `guillotine-compare` with 0-tolerance parity).
+- Keep Cloudflare Linux containers (`./scripts/cf_run.sh`) strictly for Linux CI and full 66,652-case EEST state-test runs (so EEST fixtures never consume local Mac disk):
+  - Linux CI build & unit test: `./scripts/cf_run.sh "swift build -c release && swift test"`
+  - Full EEST (`66,652` cases at `$EEST_DIR`): `NEED_EEST=1 USE_BUILD_CACHE=1 SAVE_BUILD_CACHE=1 ./scripts/cf_run.sh ".build/release/guillotine-swift-eest --dir \$EEST_DIR --threads 4"`
+- Available inside Cloudflare Linux CI:
   - Swift 6.4.3 on `PATH` (`/opt/swift/usr/bin/swift`)
   - Prebuilt C crypto deps in `/opt/evm-deps/include` & `/opt/evm-deps/lib`: `libckzg.a`, `libblst.a`, `libsecp256k1.a`, `libmcl.a`, `libyyjson.a` (+ system `-lgmp -lcrypto -lstdc++ -lpthread -lm`)
   - KZG trusted setup: `/opt/evm-deps/trusted_setup.txt`

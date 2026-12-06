@@ -859,8 +859,26 @@ static int read_hex_token(FILE *f, uint8_t *dst, size_t n)
 
 static void kzg_init(void)
 {
+    char fallback_buf[1024];
     const char *path = getenv("CEVM_KZG_TRUSTED_SETUP");
-    if (path == NULL || path[0] == '\0') path = "/opt/evm-deps/trusted_setup.txt";
+    if (path == NULL || path[0] == '\0') {
+        const char *deps = getenv("EVM_DEPS");
+        if (deps != NULL && deps[0] != '\0') {
+            int n = snprintf(fallback_buf, sizeof(fallback_buf), "%s/trusted_setup.txt", deps);
+            if (n > 0 && (size_t)n < sizeof(fallback_buf)) path = fallback_buf;
+        }
+    }
+    if (path == NULL || path[0] == '\0') {
+#ifdef __APPLE__
+        const char *home = getenv("HOME");
+        if (home != NULL && home[0] != '\0') {
+            int n = snprintf(fallback_buf, sizeof(fallback_buf),
+                             "%s/.cache/guillotine-swift/evm-deps-macos/trusted_setup.txt", home);
+            if (n > 0 && (size_t)n < sizeof(fallback_buf)) path = fallback_buf;
+        }
+#endif
+        if (path == NULL || path[0] == '\0') path = "/opt/evm-deps/trusted_setup.txt";
+    }
     FILE *f = fopen(path, "r");
     if (f == NULL) {
         fprintf(stderr, "cevm: cannot open KZG trusted setup %s\n", path);

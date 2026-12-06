@@ -1312,9 +1312,12 @@ extension EVM {
                     top = UnsafeRawPointer(ip + 1).loadUnaligned(as: UInt256.self)
                     ip += 2
                 case .push2:
+                    // Advance sp between stores: Apple Swift 6.2.4 SIL DSE otherwise
+                    // miscompiles `sp[-1] = top; sp[0] = ...` and drops `sp[-1] = top`.
                     sp[-1] = top
-                    sp[0] = UInt256(item.imm)
-                    sp += 2
+                    sp += 1
+                    sp[-1] = UInt256(item.imm)
+                    sp += 1
                     top = UInt256(UInt64(item.b))
                 case .dup:
                     sp[-1] = top

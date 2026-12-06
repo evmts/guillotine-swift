@@ -10,11 +10,11 @@ An Ethereum Virtual Machine interpreter in Swift 6, built on the architecture of
 | | |
 |---|---|
 | Consensus | 66,652 / 66,652 EEST `tests@v21.0.3` state tests, Frontier to Osaka |
-| Parity | 270 / 270 workload, mode and round pairs match Zig on success, gas and output; 428 / 428 on each 214-workload `evm-hillclimb` suite |
-| Speed | Cloudflare, Swift time / Zig time, median of 3 round geomeans over 45 workloads: warm 0.873× (1.15× faster than Zig), cold 0.920× (1.09× faster) |
+| Parity | 270 / 270 workload, mode and round pairs match native macOS ARM64 Zig on success, gas and output; 428 / 428 on `evm-hillclimb` |
+| Speed (macOS Only) | Apple M3 Max (macOS 26.2, Swift 6.2.4 vs Zig 0.17.1 `ReleaseFast -Dcpu=native`): **0.972× warm** (faster on 20/45), **1.331× cold** (median of 3 round geomeans; lower = faster) |
 | Tracing | `--trace` (EIP-3155 NDJSON) and `--trace-profile` (counters), no code on the timed path |
 
-Against the previous revision in the same container, cold improved in all three rounds (1.000× to 0.920×). The warm change (0.890× to 0.873×) is within round-to-round variation. See [benchmarks and methodology](BENCHMARKS.md) and the [performance and safety review](PERF_REVIEW.md).
+Benchmarks focus exclusively on **macOS (Apple Silicon / Darwin ARM64)**; live charts are published on [benchmarks.tevm.sh/#chains](https://benchmarks.tevm.sh/#chains). See [benchmarks and methodology](BENCHMARKS.md) and the [performance and safety review](PERF_REVIEW.md).
 
 ## Architecture
 
@@ -64,22 +64,27 @@ Against the previous revision in the same container, cold improved in all three 
 | `Sources/CEvmDeps` | C interop: Keccak-256, precompiles, 256-bit division, JSON |
 | `Sources/guillotine-swift-eest` | Parallel EEST state-test runner |
 | `Sources/guillotine-swift-bench` | Cross-EVM benchmark CLI |
-| `scripts/cf_run.sh` | Runs any command in a Cloudflare Container with the toolchain, deps and fixtures |
+| `scripts/build_macos_deps.sh` | Builds static macOS ARM64 C crypto deps (`libblst`, `libsecp256k1`, `libmcl`, `libyyjson`) into `$HOME/.cache/guillotine-swift/evm-deps-macos` |
+| `scripts/bench_macos.sh` | Native macOS Apple Silicon 45-workload benchmark & parity runner against macOS ARM64 Zig |
+| `scripts/cf_run.sh` | Runs Linux CI and full 66,652-case EEST runs in a Cloudflare Container |
 | `scripts/bench_compare.py` | Parity and timing against the Zig `guillotine-compare` binary |
 | `scripts/trace_check.py` | Schema and consistency checks of `--trace` and `--trace-profile` output |
 
-## Build and test
+## Build, test and benchmark (macOS)
 
-Builds, tests and benchmarks run in Cloudflare Containers. The C target links prebuilt libraries from `/opt/evm-deps`, which the container provides.
+Benchmarks focus exclusively on **macOS (Apple Silicon / Darwin ARM64)**. Build the static C crypto dependencies once and run release tests plus three interleaved 45-workload rounds locally:
+
+```sh
+./scripts/build_macos_deps.sh
+./scripts/bench_macos.sh --rounds 3 \
+  --zig /path/to/guillotine-compare \
+  --workloads /path/to/Guillotine/bench/compare/workloads
+```
+
+Linux Cloudflare Containers remain available for CI and full 66,652-case EEST verification:
 
 ```sh
 ./scripts/cf_run.sh "swift build -c release && swift test"
-```
-
-To run all three EEST modes and three interleaved benchmark rounds after the unit tests, use a fresh container.
-
-```sh
-NEED_EEST=1 NEED_BENCH=1 ./scripts/cf_run.sh "bash scripts/verify.sh"
 ```
 
 ## Run the state tests

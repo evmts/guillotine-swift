@@ -68,9 +68,13 @@ func parseOptions() -> Options {
 
 @inline(__always)
 func nowNs() -> UInt64 {
+    #if os(macOS)
+    return clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
+    #else
     var ts = timespec()
     clock_gettime(CLOCK_MONOTONIC, &ts)
     return UInt64(ts.tv_sec) * 1_000_000_000 + UInt64(ts.tv_nsec)
+    #endif
 }
 
 func hexWord(_ json: JSON, _ what: String) -> UInt256 {

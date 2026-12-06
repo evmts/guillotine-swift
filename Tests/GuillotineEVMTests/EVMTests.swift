@@ -88,8 +88,11 @@ final class EVMTests: XCTestCase {
         let evm = EVM(fork: .osaka)
         func ops(_ hex: String) -> [Op] {
             let code = Code(hexToBytes(hex)!)
-            let entry = evm.compile(code, Schedule(fork: evm.fork), from: 0)
-            return (0..<4).map { entry[$0].op }
+            let schedule = Schedule(fork: evm.fork)
+            return withExtendedLifetime(schedule) {
+                let entry = evm.compile(code, schedule, from: 0)
+                return (0..<4).map { entry[$0].op }
+            }
         }
         // PUSH1 x; PUSH1 c; SWAP1; DIV|MOD; STOP
         XCTAssertEqual(ops("6064600a900400"), [.block, .pushSmall, .divTopImm, .invalid])
@@ -97,10 +100,13 @@ final class EVMTests: XCTestCase {
         XCTAssertEqual(ops("60646008900400").prefix(3), [.block, .pushSmall, .shrImm])
         XCTAssertEqual(ops("60646008900600").prefix(3), [.block, .pushSmall, .andImm])
         XCTAssertEqual(ops("60645f900400").prefix(3), [.block, .pushSmall, .andImm])
-        let entry = evm.compile(Code(hexToBytes("6064600a900400")!), Schedule(fork: evm.fork), from: 0)
-        XCTAssertEqual(entry[3].imm, 10 << 60)
-        XCTAssertEqual(entry[2].b, 60)
-        XCTAssertEqual(entry[4].op, .stop)
+        let schedule = Schedule(fork: evm.fork)
+        withExtendedLifetime(schedule) {
+            let entry = evm.compile(Code(hexToBytes("6064600a900400")!), schedule, from: 0)
+            XCTAssertEqual(entry[3].imm, 10 << 60)
+            XCTAssertEqual(entry[2].b, 60)
+            XCTAssertEqual(entry[4].op, .stop)
+        }
     }
 
     func testExactGasForStraightLineCode() {

@@ -1,6 +1,41 @@
 // swift-tools-version:6.0
+import Foundation
 import PackageDescription
 
+// Platform-specific architecture tuning and C crypto dependency roots.
+// Benchmarks target macOS (Apple Silicon / Darwin ARM64) exclusively; Linux
+// support is retained for CI and full 66,652-case EEST verification.
+#if os(macOS)
+let homeDir = ProcessInfo.processInfo.environment["HOME"] ?? "/tmp"
+let evmDepsDir = ProcessInfo.processInfo.environment["EVM_DEPS"]
+    ?? "\(homeDir)/.cache/guillotine-swift/evm-deps-macos"
+let brewPrefix = FileManager.default.fileExists(atPath: "/opt/homebrew")
+    ? "/opt/homebrew"
+    : "/usr/local"
+let cIncludeFlags = [
+    "-I\(evmDepsDir)/include",
+    "-I\(brewPrefix)/opt/gmp/include",
+    "-I\(brewPrefix)/opt/openssl@3/include",
+    "-O3",
+]
+let cLinkSearchFlags = [
+    "-L\(evmDepsDir)/lib",
+    "-L\(brewPrefix)/opt/gmp/lib",
+    "-L\(brewPrefix)/opt/openssl@3/lib",
+]
+let cxxStdlib = "c++"
+#if arch(arm64)
+let cpuFlags = ["-mcpu=native"]
+let swiftCpuFlags = ["-Xcc", "-mcpu=native"]
+#else
+let cpuFlags = ["-march=native"]
+let swiftCpuFlags = ["-Xcc", "-march=native"]
+#endif
+#else
+let evmDepsDir = ProcessInfo.processInfo.environment["EVM_DEPS"] ?? "/opt/evm-deps"
+let cIncludeFlags = ["-I\(evmDepsDir)/include", "-O3"]
+let cLinkSearchFlags = ["-L\(evmDepsDir)/lib"]
+let cxxStdlib = "stdc++"
 // x86-64-v3 (AVX2, BMI2, ADX-class cores) gives the 256-bit arithmetic MULX and friends.
 #if arch(x86_64)
 let cpuFlags = ["-march=x86-64-v3"]
@@ -8,6 +43,7 @@ let swiftCpuFlags = ["-Xcc", "-march=x86-64-v3"]
 #else
 let cpuFlags: [String] = []
 let swiftCpuFlags: [String] = []
+#endif
 #endif
 
 let swiftFlags: [SwiftSetting] = [
@@ -26,6 +62,9 @@ let swiftFlags: [SwiftSetting] = [
 
 let package = Package(
     name: "guillotine-swift",
+    platforms: [
+        .macOS(.v15),
+    ],
     products: [
         .library(name: "GuillotineEVM", targets: ["GuillotineEVM"]),
         .executable(name: "guillotine-swift-eest", targets: ["guillotine-swift-eest"]),
@@ -35,13 +74,13 @@ let package = Package(
         .target(
             name: "CEvmDeps",
             path: "Sources/CEvmDeps",
-            cSettings: [.unsafeFlags(["-I/opt/evm-deps/include", "-O3"] + cpuFlags)],
-            cxxSettings: [.unsafeFlags(["-I/opt/evm-deps/include", "-O3"] + cpuFlags)],
+            cSettings: [.unsafeFlags(cIncludeFlags + cpuFlags)],
+            cxxSettings: [.unsafeFlags(cIncludeFlags + cpuFlags)],
             linkerSettings: [
-                .unsafeFlags(["-L/opt/evm-deps/lib"]),
-                .linkedLibrary("ckzg"), .linkedLibrary("blst"), .linkedLibrary("secp256k1"),
+                .unsafeFlags(cLinkSearchFlags),
+                .linkedLibrary("blst"), .linkedLibrary("secp256k1"),
                 .linkedLibrary("mcl"), .linkedLibrary("yyjson"),
-                .linkedLibrary("gmp"), .linkedLibrary("crypto"), .linkedLibrary("stdc++"),
+                .linkedLibrary("gmp"), .linkedLibrary("crypto"), .linkedLibrary(cxxStdlib),
                 .linkedLibrary("pthread"), .linkedLibrary("m"),
             ]
         ),

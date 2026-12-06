@@ -176,14 +176,25 @@ final class ModexpTests: XCTestCase {
     func testGasSchedules() {
         // From Guillotine's ModExp.calculateGas boundary tests (32-byte operands, 0xff.. exponent).
         let ff = [UInt8](repeating: 0xff, count: 32)
-        let input = word(32) + word(32) + word(32) + [UInt8](repeating: 0, count: 31) + [3] + ff + [UInt8](repeating: 0, count: 31) + [7]
+        let pad31 = [UInt8](repeating: 0, count: 31)
+        var input = word(32)
+        input += word(32)
+        input += word(32)
+        input += pad31
+        input.append(3)
+        input += ff
+        input += pad31
+        input.append(7)
         XCTAssertEqual(call(0x05, Fork.byzantium, input).gasUsed, 13056)
         XCTAssertEqual(call(0x05, Fork.prague, input).gasUsed, 1360)
         XCTAssertEqual(call(0x05, Fork.osaka, input).gasUsed, 4080)
         // Osaka, 64-byte operands, 33-byte exponent with zero head: 2 * 8^2 * 16 = 2048.
         let zeroHead = word(64) + word(33) + word(64)
         XCTAssertEqual(call(0x05, Fork.osaka, zeroHead).gasUsed, 2048)
-        let ffHead = word(64) + word(33) + word(64) + [UInt8](repeating: 0, count: 64) + ff + [0xff]
+        var ffHead = zeroHead
+        ffHead += [UInt8](repeating: 0, count: 64)
+        ffHead += ff
+        ffHead.append(0xff)
         XCTAssertEqual(call(0x05, Fork.osaka, ffHead).gasUsed, 34688)
     }
 }
