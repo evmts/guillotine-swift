@@ -94,21 +94,6 @@ extension State {
         return Trie.root(entries)
     }
 
-    /// keccak256 of the RLP list of the transaction's logs, as state-test fixtures record it.
-    public func logsHash() -> UInt256 {
-        var payload = [UInt8]()
-        for log in logs {
-            let topics = [log.topic0, log.topic1, log.topic2, log.topic3].prefix(log.topicCount)
-            let data = Array(logData[log.dataOffset..<(log.dataOffset + log.dataCount)])
-            payload.append(contentsOf: RLP.list([
-                RLP.bytes(log.address.bytes),
-                RLP.list(topics.map { RLP.bytes($0.bigEndianBytes) }),
-                RLP.bytes(data),
-            ]))
-        }
-        return keccak256(RLP.list(payload: payload))
-    }
-
     /// Makes a nonexistent account exist (journaled).
     func ensureExists(_ i: Int) {
         if !accounts[i].exists {

@@ -11,6 +11,7 @@
 #include <gmp.h>
 #include <openssl/bn.h>
 #include <openssl/ec.h>
+#include <openssl/ecdsa.h>
 #include <openssl/err.h>
 #include <openssl/obj_mac.h>
 #include <openssl/sha.h>
@@ -118,6 +119,17 @@ static int run_ecrecover(const uint8_t *input, size_t input_len, uint64_t gas_li
 // 0x02 SHA256, 0x03 RIPEMD160, 0x04 IDENTITY
 // ---------------------------------------------------------------------------------------------
 
+// OpenSSL 3 implements the one-shot SHA256() as EVP_Q_digest, which fetches the algorithm
+// from the provider store and allocates a context on every call (~270 ns). The low-level
+// context API hashes directly.
+static void sha256(const uint8_t *in, size_t len, uint8_t out[32])
+{
+    SHA256_CTX c;
+    SHA256_Init(&c);
+    SHA256_Update(&c, in, len);
+    SHA256_Final(out, &c);
+}
+
 static int run_sha256(const uint8_t *input, size_t input_len, uint64_t gas_limit, uint64_t *gas_used,
                       uint8_t **out, size_t *out_len)
 {
@@ -125,7 +137,7 @@ static int run_sha256(const uint8_t *input, size_t input_len, uint64_t gas_limit
     if (gas > gas_limit) return 0;
     uint8_t *res = (uint8_t *)malloc(32);
     if (res == NULL) return 0;
-    SHA256(input, input_len, res);
+    sha256(input, input_len, res);
     return succeed(gas, gas_used, res, 32, out, out_len);
 }
 
@@ -815,7 +827,10 @@ static int run_bls_map_g2(const uint8_t *input, size_t input_len, uint64_t gas_l
 
 static pthread_once_t g_kzg_once = PTHREAD_ONCE_INIT;
 static int g_kzg_ready = 0;
-static blst_p2 g_kzg_tau_g2; // [tau]G2: the second G2 monomial point of the trusted setup
+// Miller-loop lines of the two fixed G2 points of the verification equation: the G2
+// generator and [tau]G2 (the second G2 monomial point of the trusted setup).
+static blst_fp6 g_kzg_lines_g2[68];
+static blst_fp6 g_kzg_lines_tau[68];
 
 static int hex_nibble(int c)
 {
@@ -861,7 +876,8 @@ static void kzg_init(void)
     fclose(f);
     blst_p2_affine a;
     if (ok && blst_p2_uncompress(&a, g2) == BLST_SUCCESS && !blst_p2_affine_is_inf(&a) && blst_p2_affine_in_g2(&a)) {
-        blst_p2_from_affine(&g_kzg_tau_g2, &a);
+        blst_precompute_lines(g_kzg_lines_tau, &a);
+        blst_precompute_lines(g_kzg_lines_g2, blst_p2_affine_generator());
         g_kzg_ready = 1;
     } else {
         fprintf(stderr, "cevm: malformed KZG trusted setup %s\n", path);
@@ -890,7 +906,21 @@ static int kzg_read_fr(blst_scalar *out, const uint8_t in[32])
     return blst_scalar_fr_check(out);
 }
 
-// Verifies e(C - [y]G1, G2) == e(proof, [tau]G2 - [z]G2), as c-kzg verify_kzg_proof_impl.
+// Multiplies the Miller loop of (P, lines) into `acc`. e(O, Q) = 1, so infinity contributes nothing.
+static void kzg_miller_term(blst_fp12 *acc, const blst_fp6 lines[68], const blst_p1 *p)
+{
+    blst_p1_affine a;
+    blst_p1_to_affine(&a, p);
+    if (blst_p1_affine_is_inf(&a)) return;
+    blst_fp12 l;
+    blst_miller_loop_lines(&l, lines, &a);
+    blst_fp12_mul(acc, acc, &l);
+}
+
+// Verifies c-kzg's verify_kzg_proof_impl equation e(C - [y]G1, G2) == e(proof, [tau]G2 - [z]G2)
+// in the equivalent form e(C - [y]G1 + [z]proof, G2) * e(-proof, [tau]G2) == 1, since
+// e(proof, -[z]G2) = e([z]proof, G2)^-1. The scalar multiplication moves from G2 to G1 and both
+// G2 points are constants whose Miller-loop lines are precomputed at setup.
 static int kzg_verify(const uint8_t z_be[32], const uint8_t y_be[32], const uint8_t c_bytes[48],
                       const uint8_t proof_bytes[48], int *valid)
 {
@@ -899,30 +929,19 @@ static int kzg_verify(const uint8_t z_be[32], const uint8_t y_be[32], const uint
     if (!kzg_read_g1(&commitment, c_bytes) || !kzg_read_g1(&proof, proof_bytes)) return 0;
     if (!kzg_read_fr(&z, z_be) || !kzg_read_fr(&y, y_be)) return 0;
 
-    blst_p2 x_g2, x_minus_z;
-    blst_p2_mult(&x_g2, blst_p2_generator(), z.b, 255);
-    blst_p2_cneg(&x_g2, 1);
-    blst_p2_add_or_double(&x_minus_z, &g_kzg_tau_g2, &x_g2);
-
-    blst_p1 y_g1, p_minus_y;
+    blst_p1 y_g1, z_proof, lhs;
     blst_p1_mult(&y_g1, blst_p1_generator(), y.b, 255);
     blst_p1_cneg(&y_g1, 1);
-    blst_p1_add_or_double(&p_minus_y, &commitment, &y_g1);
+    blst_p1_add_or_double(&lhs, &commitment, &y_g1);
+    blst_p1_mult(&z_proof, &proof, z.b, 255);
+    blst_p1_add_or_double(&lhs, &lhs, &z_proof);
+    blst_p1_cneg(&proof, 1);
 
-    // pairings_verify(P - y, G2, proof, X - z): e(-(P - y), G2) * e(proof, X - z) == 1.
-    blst_p1_cneg(&p_minus_y, 1);
-    blst_p1_affine aa1, bb1;
-    blst_p2_affine aa2, bb2;
-    blst_p1_to_affine(&aa1, &p_minus_y);
-    blst_p1_to_affine(&bb1, &proof);
-    blst_p2_to_affine(&aa2, blst_p2_generator());
-    blst_p2_to_affine(&bb2, &x_minus_z);
-    blst_fp12 l0, l1;
-    blst_miller_loop(&l0, &aa2, &aa1);
-    blst_miller_loop(&l1, &bb2, &bb1);
-    blst_fp12_mul(&l0, &l0, &l1);
-    blst_final_exp(&l0, &l0);
-    *valid = blst_fp12_is_one(&l0);
+    blst_fp12 acc = *blst_fp12_one();
+    kzg_miller_term(&acc, g_kzg_lines_g2, &lhs);
+    kzg_miller_term(&acc, g_kzg_lines_tau, &proof);
+    blst_final_exp(&acc, &acc);
+    *valid = blst_fp12_is_one(&acc);
     return 1;
 }
 
@@ -935,7 +954,7 @@ static int run_point_evaluation(const uint8_t *input, size_t input_len, uint64_t
     const uint8_t *versioned_hash = input, *z = input + 32, *y = input + 64, *commitment = input + 96,
                   *proof = input + 144;
     uint8_t h[32];
-    SHA256(commitment, 48, h);
+    sha256(commitment, 48, h);
     h[0] = 0x01; // VERSIONED_HASH_VERSION_KZG
     if (memcmp(h, versioned_hash, 32) != 0) return 0;
     pthread_once(&g_kzg_once, kzg_init);
@@ -971,10 +990,13 @@ static void p256_init(void)
     if (g_p256 == NULL) fprintf(stderr, "cevm: OpenSSL lacks P-256\n");
 }
 
-// Per-thread OpenSSL scratch, created on first use and reused across calls.
+// Per-thread OpenSSL objects, created on first use and reused across calls: the key whose
+// public point is replaced on every call, the signature and the coordinate bignums.
 typedef struct {
+    EC_KEY *key;
     EC_POINT *q;
-    EC_POINT *r;
+    ECDSA_SIG *sig;
+    BIGNUM *x, *y;
     BN_CTX *ctx;
 } p256_tls;
 
@@ -986,7 +1008,10 @@ static void p256_destroy(void *ptr)
 {
     p256_tls *t = ptr;
     EC_POINT_free(t->q);
-    EC_POINT_free(t->r);
+    EC_KEY_free(t->key);
+    ECDSA_SIG_free(t->sig);
+    BN_free(t->x);
+    BN_free(t->y);
     BN_CTX_free(t->ctx);
     free(t);
 }
@@ -1006,10 +1031,21 @@ static p256_tls *p256_state(void)
     if (t != NULL) return t;
     t = calloc(1, sizeof(*t));
     if (t == NULL) return NULL;
+    t->key = EC_KEY_new();
     t->q = EC_POINT_new(g_p256);
-    t->r = EC_POINT_new(g_p256);
+    t->sig = ECDSA_SIG_new();
+    t->x = BN_new();
+    t->y = BN_new();
     t->ctx = BN_CTX_new();
-    if (!t->q || !t->r || !t->ctx || pthread_setspecific(p256_key, t) != 0) {
+    BIGNUM *r = BN_new(), *s = BN_new();
+    if (t->sig == NULL || r == NULL || s == NULL || ECDSA_SIG_set0(t->sig, r, s) != 1) {
+        BN_free(r);
+        BN_free(s);
+        p256_destroy(t);
+        return NULL;
+    }
+    if (!t->key || EC_KEY_set_group(t->key, g_p256) != 1 || !t->q || !t->x || !t->y || !t->ctx ||
+        pthread_setspecific(p256_key, t) != 0) {
         p256_destroy(t);
         return NULL;
     }
@@ -1018,6 +1054,11 @@ static p256_tls *p256_state(void)
 
 // EIP-7951 verification. Returns 1 for a valid signature, 0 for any invalid input or
 // signature, -1 on an internal OpenSSL error.
+//
+// P-256 has cofactor 1, so a point with both coordinates below p that satisfies the curve
+// equation is a valid public key of prime order: no order multiplication or full key check
+// is needed. EC_POINT_set_affine_coordinates performs the curve-equation check, and
+// ECDSA_do_verify rejects R' = O and compares R'.x mod n with r.
 static int p256_verify(const uint8_t in[160])
 {
     const uint8_t *h = in, *r = in + 32, *s = in + 64, *qx = in + 96, *qy = in + 128;
@@ -1027,40 +1068,21 @@ static int p256_verify(const uint8_t in[160])
     if (all_zero(qx, 32) && all_zero(qy, 32)) return 0; // infinity encoding
     p256_tls *t = p256_state();
     if (t == NULL) return -1;
-    BN_CTX *ctx = t->ctx;
-    const BIGNUM *n = EC_GROUP_get0_order(g_p256);
-    int result = -1;
-    BN_CTX_start(ctx);
-    BIGNUM *x = BN_CTX_get(ctx), *y = BN_CTX_get(ctx), *e = BN_CTX_get(ctx), *br = BN_CTX_get(ctx),
-           *bs = BN_CTX_get(ctx), *w = BN_CTX_get(ctx), *u1 = BN_CTX_get(ctx), *u2 = BN_CTX_get(ctx),
-           *rx = BN_CTX_get(ctx);
-    if (rx == NULL) goto done;
-    if (BN_bin2bn(qx, 32, x) == NULL || BN_bin2bn(qy, 32, y) == NULL || BN_bin2bn(h, 32, e) == NULL ||
-        BN_bin2bn(r, 32, br) == NULL || BN_bin2bn(s, 32, bs) == NULL) {
-        goto done;
+    const BIGNUM *sr, *ss;
+    ECDSA_SIG_get0(t->sig, &sr, &ss);
+    int result;
+    if (BN_bin2bn(qx, 32, t->x) == NULL || BN_bin2bn(qy, 32, t->y) == NULL ||
+        BN_bin2bn(r, 32, (BIGNUM *)sr) == NULL || BN_bin2bn(s, 32, (BIGNUM *)ss) == NULL) {
+        result = -1;
+    } else if (EC_POINT_set_affine_coordinates(g_p256, t->q, t->x, t->y, t->ctx) != 1 ||
+               EC_KEY_set_public_key(t->key, t->q) != 1) {
+        result = 0; // off the curve
+    } else {
+        result = ECDSA_do_verify(h, 32, t->sig, t->key) == 1 ? 1 : 0;
     }
-    // OpenSSL 3 rejects off-curve coordinates here; is_on_curve makes the check explicit.
-    if (EC_POINT_set_affine_coordinates(g_p256, t->q, x, y, ctx) != 1 ||
-        EC_POINT_is_on_curve(g_p256, t->q, ctx) != 1) {
-        result = 0;
-        goto done;
-    }
-    // R' = (h * s^-1) G + (r * s^-1) Q; reject R' = O; accept iff R'.x mod n == r.
-    if (BN_mod_inverse(w, bs, n, ctx) == NULL || !BN_nnmod(e, e, n, ctx) || !BN_mod_mul(u1, e, w, n, ctx) ||
-        !BN_mod_mul(u2, br, w, n, ctx) || EC_POINT_mul(g_p256, t->r, u1, t->q, u2, ctx) != 1) {
-        goto done;
-    }
-    if (EC_POINT_is_at_infinity(g_p256, t->r)) {
-        result = 0;
-        goto done;
-    }
-    if (EC_POINT_get_affine_coordinates(g_p256, t->r, rx, NULL, ctx) != 1 || !BN_nnmod(rx, rx, n, ctx)) goto done;
-    result = BN_cmp(rx, br) == 0 ? 1 : 0;
-done:
     // Rejected points leave entries on OpenSSL's per-thread error queue; drop them so the
     // queue does not grow across hot-loop calls.
     ERR_clear_error();
-    BN_CTX_end(ctx);
     return result;
 }
 

@@ -463,3 +463,96 @@ extension PointEvaluationTests {
         }
     }
 }
+
+extension P256VerifyTests {
+    /// EIP-7951 range and curve checks around the cofactor-1 fast path: each invalid input
+    /// returns empty output and still charges 6900 gas.
+    func testInvalidRangesAndPoints() throws {
+        let valid = try loadVectors("p256Verify").first { $0.Expected?.isEmpty == false }!
+        let input = bytes(valid.Input)
+        let empty = RunResult(ok: true, gasUsed: 6900, output: [])
+        let n = bytes("ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551")
+        let p = bytes("ffffffff00000001000000000000000000000000ffffffffffffffffffffffff")
+        let all = [UInt8](repeating: 0xff, count: 32)
+        func mutate(_ range: Range<Int>, _ value: [UInt8]) -> [UInt8] {
+            var m = input
+            m.replaceSubrange(range, with: value)
+            return m
+        }
+        let cases: [(String, [UInt8])] = [
+            ("r = 0", mutate(32..<64, word(0))),
+            ("r = n", mutate(32..<64, n)),
+            ("r > n", mutate(32..<64, all)),
+            ("s = 0", mutate(64..<96, word(0))),
+            ("s = n", mutate(64..<96, n)),
+            ("s > n", mutate(64..<96, all)),
+            ("qx = p", mutate(96..<128, p)),
+            ("qx > p", mutate(96..<128, all)),
+            ("qy = p", mutate(128..<160, p)),
+            ("qy > p", mutate(128..<160, all)),
+            ("infinity", mutate(96..<160, [UInt8](repeating: 0, count: 64))),
+            ("(0, 1) off curve", mutate(96..<160, word(0) + word(1))),
+            ("(1, 1) off curve", mutate(96..<160, word(1) + word(1))),
+            ("wrong hash", mutate(0..<32, word(7))),
+        ]
+        for (name, bad) in cases {
+            XCTAssertEqual(call(0x100, Fork.osaka, bad), empty, name)
+            // A valid call right after must still verify with the reused key object.
+            XCTAssertEqual(call(0x100, Fork.osaka, input).output, word(1), "valid after \(name)")
+        }
+    }
+}
+
+extension Bn254Tests {
+    /// Several pairs share one Miller loop and one final exponentiation, also across the
+    /// 16-pair batch boundary.
+    func testMultiPairPairing() {
+        // G2 generator (x_imag, x_real, y_imag, y_real).
+        let g2 = bytes(
+            "198e9393920d483a7260bfb731fb5d25f1aa493335a9e71297e485b7aef312c2"
+                + "1800deef121f1e76426a00665e5c4479674322d4f75edadd46debd5cd992f6ed"
+                + "090689d0585ff075ec9e99ad690c3395bc4b313370b38ef355acdadcd122975b"
+                + "12c85ea5db8c6deb4aab71808dcb408fe3d1e7690c43d37b4ce6cc0166fa7daa")
+        let negG1 = word(1) + bytes("30644e72e131a029b85045b68181585d97816a916871ca8d3c208c16d87cfd45")
+        let twoG1 = call(0x06, Fork.istanbul, Self.g1 + Self.g1).output
+        // e(G1, G2) * e(-G1, G2) = 1.
+        XCTAssertEqual(call(0x08, Fork.istanbul, Self.g1 + g2 + negG1 + g2).output, word(1))
+        // e(2 G1, G2) * e(-G1, G2) * e(-G1, G2) = 1.
+        XCTAssertEqual(call(0x08, Fork.istanbul, twoG1 + g2 + negG1 + g2 + negG1 + g2).output, word(1))
+        // e(G1, G2) * e(G1, G2) != 1.
+        XCTAssertEqual(call(0x08, Fork.istanbul, Self.g1 + g2 + Self.g1 + g2).output, word(0))
+        // 17 cancelling pairs (8 x (G1, -G1) plus one infinity pair) cross the batch of 16.
+        var input = [UInt8]()
+        for _ in 0..<8 { input += Self.g1 + g2 + negG1 + g2 }
+        input += [UInt8](repeating: 0, count: 192)
+        XCTAssertEqual(call(0x08, Fork.istanbul, input), RunResult(ok: true, gasUsed: 45000 + 34000 * 17, output: word(1)))
+        // 17 pairs whose product is e(G1, G2) != 1: one unmatched G1 after the batch boundary.
+        input = []
+        for _ in 0..<8 { input += Self.g1 + g2 + negG1 + g2 }
+        input += Self.g1 + g2
+        XCTAssertEqual(call(0x08, Fork.istanbul, input).output, word(0))
+        // 18 pairs: 9 cancelling pairs, the unmatched halves split across the boundary.
+        input = []
+        for _ in 0..<9 { input += Self.g1 + g2 }
+        for _ in 0..<9 { input += negG1 + g2 }
+        XCTAssertEqual(call(0x08, Fork.istanbul, input).output, word(1))
+    }
+}
+
+extension PointEvaluationTests {
+    /// The rearranged pairing equation must still bind z, y, the commitment and the proof.
+    func testRearrangedEquationRejectsEachWrongInput() throws {
+        let input = bytes(try loadVectors("pointEvaluation")[0].Input)
+        XCTAssertTrue(call(0x0a, Fork.cancun, input).ok)
+        var wrongZ = input
+        wrongZ[63] ^= 1
+        XCTAssertFalse(call(0x0a, Fork.cancun, wrongZ).ok)
+        var wrongY = input
+        wrongY[94] ^= 1
+        XCTAssertFalse(call(0x0a, Fork.cancun, wrongY).ok)
+        // A valid proof for the commitment with an infinity proof substituted fails.
+        var infinityProof = input
+        infinityProof.replaceSubrange(144..<192, with: [0xc0] + [UInt8](repeating: 0, count: 47))
+        XCTAssertFalse(call(0x0a, Fork.cancun, infinityProof).ok)
+    }
+}

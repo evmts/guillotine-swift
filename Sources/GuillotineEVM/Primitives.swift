@@ -124,10 +124,10 @@ extension Address: CustomStringConvertible {
 /// Keccak-256 of `count` bytes at `p`, as a big-endian word.
 @inline(__always)
 public func keccak256(_ p: UnsafePointer<UInt8>?, _ count: Int) -> UInt256 {
-    withUnsafeTemporaryAllocation(of: UInt8.self, capacity: 32) { out in
-        cevm_keccak256(p, count, out.baseAddress!)
-        return UInt256(bigEndian: UnsafeRawPointer(out.baseAddress!))
-    }
+    if count == 0 { return emptyCodeHash }
+    var word = UInt256()
+    withUnsafeMutableBytes(of: &word) { cevm_keccak256_word(p, count, $0.baseAddress!.assumingMemoryBound(to: UInt64.self)) }
+    return word
 }
 
 public func keccak256(_ bytes: [UInt8]) -> UInt256 {

@@ -267,16 +267,11 @@ struct SlotTable {
     }
 }
 
-public struct LogEntry {
+/// One decoded log record. `State` stores logs RLP-encoded; `State.logs` decodes them.
+public struct LogEntry: Equatable {
     public var address: Address
-    public var topicCount: Int
-    public var topic0 = UInt256.zero
-    public var topic1 = UInt256.zero
-    public var topic2 = UInt256.zero
-    public var topic3 = UInt256.zero
-    /// Range of the data bytes in `State.logData`.
-    public var dataOffset: Int
-    public var dataCount: Int
+    public var topics: [UInt256]
+    public var data: [UInt8]
 }
 
 /// One undo record. Plain data, appended to a flat buffer.
@@ -293,7 +288,9 @@ struct JournalEntry {
 
 public struct Snapshot {
     var journal: Int
+    /// Number of logs emitted.
     var logs: Int
+    /// Length of the RLP log payload in `State.logBuffer`.
     var logData: Int
     var refund: Int64
 }
@@ -319,8 +316,17 @@ public final class State {
     private var journalCapacity: Int
     var codeUndo: ContiguousArray<Code?> = []
     var accountUndo: ContiguousArray<Account> = []
-    public internal(set) var logs: ContiguousArray<LogEntry> = []
-    public internal(set) var logData: ContiguousArray<UInt8> = []
+    /// The transaction's logs as one append-only RLP payload: each log is encoded as
+    /// `[address, [topics...], data]` when it is emitted. Reverting truncates, and the logs
+    /// hash is one Keccak over the payload behind its list header. The payload starts at
+    /// `logBuffer + State.logHeadroom`; the headroom holds that list header.
+    private var logBuffer: UnsafeMutablePointer<UInt8>?
+    private var logCapacity = 0
+    /// Length of the RLP log payload.
+    public private(set) var logBytes = 0
+    /// Number of logs emitted.
+    public private(set) var logCount = 0
+    static let logHeadroom = 9
     public var refund: Int64 = 0
     var epoch: UInt32 = 1
     var touchedList: ContiguousArray<Int32> = []
@@ -348,6 +354,7 @@ public final class State {
         journal.deallocate()
         slots.deallocate()
         transient.deallocate()
+        logBuffer?.deallocate()
     }
 
     // MARK: Accounts
@@ -584,21 +591,79 @@ public final class State {
 
     // MARK: Logs
 
+    @inline(never)
+    private func growLogBuffer(_ need: Int) {
+        let capacity = Swift.max(2 * logCapacity, logBytes + need, 1024)
+        let next = UnsafeMutablePointer<UInt8>.allocate(capacity: State.logHeadroom + capacity)
+        if let old = logBuffer {
+            (next + State.logHeadroom).update(from: old + State.logHeadroom, count: logBytes)
+            old.deallocate()
+        }
+        logBuffer = next
+        logCapacity = capacity
+    }
+
+    /// Appends the RLP encoding of a log. Topic `i` is `topics[-i]` (the EVM stack order of
+    /// LOG1...LOG4 operands, read in place).
     func addLog(_ address: Address, topics: UnsafePointer<UInt256>, topicCount: Int, data: UnsafePointer<UInt8>?, dataCount: Int) {
-        var entry = LogEntry(address: address, topicCount: topicCount, dataOffset: logData.count, dataCount: dataCount)
-        if topicCount > 0 { entry.topic0 = topics[0] }
-        if topicCount > 1 { entry.topic1 = topics[1] }
-        if topicCount > 2 { entry.topic2 = topics[2] }
-        if topicCount > 3 { entry.topic3 = topics[3] }
-        if dataCount > 0 { logData.append(contentsOf: UnsafeBufferPointer(start: data, count: dataCount)) }
-        logs.append(entry)
+        let dataHeader = dataCount == 1 && data![0] < 0x80 ? 0 : RLP.headerLength(dataCount)
+        let topicsLength = 33 * topicCount
+        let body = 21 + 1 + (topicsLength >= 56 ? 1 : 0) + topicsLength + dataHeader + dataCount
+        let need = RLP.headerLength(body) + body
+        if logBytes + need > logCapacity { growLogBuffer(need) }
+        var p = logBuffer! + State.logHeadroom + logBytes
+        p += RLP.writeHeader(p, body, 0xC0)
+        p[0] = 0x94
+        address.store(p + 1)
+        p += 21
+        p += RLP.writeHeader(p, topicsLength, 0xC0)
+        var i = 0
+        while i < topicCount {
+            p[0] = 0xA0
+            topics[-i].storeBigEndian(p + 1)
+            p += 33
+            i += 1
+        }
+        if dataHeader > 0 { p += RLP.writeHeader(p, dataCount, 0x80) }
+        if dataCount > 0 { p.update(from: data!, count: dataCount) }
+        logBytes += need
+        logCount += 1
+    }
+
+    /// keccak256 of the RLP list of the transaction's logs, as state-test fixtures record it.
+    public func logsHash() -> UInt256 {
+        if logBuffer == nil { growLogBuffer(0) }
+        let headerLength = RLP.headerLength(logBytes)
+        let start = logBuffer! + State.logHeadroom - headerLength
+        _ = RLP.writeHeader(start, logBytes, 0xC0)
+        return keccak256(start, headerLength + logBytes)
+    }
+
+    /// The RLP log payload (the concatenated log encodings, without the list header).
+    public var logPayload: [UInt8] {
+        guard let buffer = logBuffer else { return [] }
+        return Array(UnsafeBufferPointer(start: buffer + State.logHeadroom, count: logBytes))
+    }
+
+    /// The transaction's logs, decoded from the RLP payload.
+    public var logs: [LogEntry] {
+        let payload = logPayload
+        var out = [LogEntry]()
+        var at = 0
+        while at < payload.count, let item = RLP.decode(payload, at: at), let fields = RLP.children(payload, of: item), fields.count == 3 {
+            let address = payload.withUnsafeBufferPointer { Address(bytes: UnsafeRawPointer($0.baseAddress! + fields[0].payload.lowerBound)) }
+            let topics = (RLP.children(payload, of: fields[1]) ?? []).map { UInt256(bigEndianBytes: Array(payload[$0.payload])) }
+            out.append(LogEntry(address: address, topics: topics, data: Array(payload[fields[2].payload])))
+            at = item.end
+        }
+        return out
     }
 
     // MARK: Snapshots
 
     @inline(__always)
     func snapshot() -> Snapshot {
-        Snapshot(journal: journalCount, logs: logs.count, logData: logData.count, refund: refund)
+        Snapshot(journal: journalCount, logs: logCount, logData: logBytes, refund: refund)
     }
 
     func revert(to snapshot: Snapshot) {
@@ -630,8 +695,8 @@ public final class State {
                 accounts[i] = accountUndo.removeLast()
             }
         }
-        if logs.count > snapshot.logs { logs.removeSubrange(snapshot.logs...) }
-        if logData.count > snapshot.logData { logData.removeSubrange(snapshot.logData...) }
+        logCount = snapshot.logs
+        logBytes = snapshot.logData
         refund = snapshot.refund
     }
 
@@ -653,8 +718,8 @@ public final class State {
         journalCount = 0
         if !codeUndo.isEmpty { codeUndo.removeAll(keepingCapacity: true) }
         if !accountUndo.isEmpty { accountUndo.removeAll(keepingCapacity: true) }
-        if !logs.isEmpty { logs.removeAll(keepingCapacity: true) }
-        if !logData.isEmpty { logData.removeAll(keepingCapacity: true) }
+        logCount = 0
+        logBytes = 0
         if !touchedList.isEmpty { touchedList.removeAll(keepingCapacity: true) }
         if !destructList.isEmpty { destructList.removeAll(keepingCapacity: true) }
         // Stale transient entries are ignored by their epoch; drop them once they pile up.

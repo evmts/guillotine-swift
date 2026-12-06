@@ -15,6 +15,31 @@ public enum RLP {
         out.append(contentsOf: bytes)
     }
 
+    /// Length of an RLP string or list header for a payload of `length` bytes.
+    @inline(__always)
+    public static func headerLength(_ length: Int) -> Int {
+        length < 56 ? 1 : 1 + (8 - (UInt64(length).leadingZeroBitCount >> 3))
+    }
+
+    /// Writes the RLP header for a payload of `length` bytes (`base` 0x80 string, 0xC0 list).
+    @inline(__always)
+    public static func writeHeader(_ p: UnsafeMutablePointer<UInt8>, _ length: Int, _ base: UInt8) -> Int {
+        if length < 56 {
+            p[0] = base &+ UInt8(truncatingIfNeeded: length)
+            return 1
+        }
+        let n = 8 - (UInt64(length).leadingZeroBitCount >> 3)
+        p[0] = base &+ 55 &+ UInt8(truncatingIfNeeded: n)
+        var i = n
+        var v = UInt64(length)
+        while i > 0 {
+            p[i] = UInt8(truncatingIfNeeded: v)
+            v >>= 8
+            i -= 1
+        }
+        return 1 + n
+    }
+
     /// Encodes a byte string.
     public static func bytes(_ value: [UInt8]) -> [UInt8] {
         if value.count == 1 && value[0] < 0x80 { return value }

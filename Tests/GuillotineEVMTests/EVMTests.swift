@@ -540,3 +540,62 @@ extension EVMTests {
         compare("7f" + String(repeating: "ff", count: 32) + "8018015100")
     }
 }
+
+final class LogTests: XCTestCase {
+    /// Reference encoding built from the generic RLP helpers.
+    func encode(_ address: Address, _ topics: [UInt256], _ data: [UInt8]) -> [UInt8] {
+        RLP.list([RLP.bytes(address.bytes), RLP.list(topics.map { RLP.bytes($0.bigEndianBytes) }), RLP.bytes(data)])
+    }
+
+    func testDirectRLPLogsAndRevertedCall() {
+        // target: LOG2(28, 4, 0x11, 0x22) of 0xdeadbeef; CALL other (logs 100 bytes, then reverts);
+        // LOG0 with no data; LOG1(0, 1, 0x33) of byte 0x05; LOG4(0, 70, 4, 3, 2, 1).
+        let code = "63deadbeef5f52" + "60226011" + "6004601ca2"
+            + "5f5f5f5f5f73" + String(repeating: "dd", count: 20) + "5af150"
+            + "5f5fa0"
+            + "60055f53" + "603360015fa1"
+            + "6001600260036004" + "60465fa4" + "00"
+        let reverting = "60645fa0" + "5f5ffd"
+        var memory = [UInt8](repeating: 0, count: 96)
+        memory[0] = 0x05
+        memory.replaceSubrange(28..<32, with: [0xde, 0xad, 0xbe, 0xef])
+        let expected = [
+            LogEntry(address: target, topics: [UInt256(0x11), UInt256(0x22)], data: [0xde, 0xad, 0xbe, 0xef]),
+            LogEntry(address: target, topics: [], data: []),
+            LogEntry(address: target, topics: [UInt256(0x33)], data: [0x05]),
+            LogEntry(address: target, topics: [UInt256(4), UInt256(3), UInt256(2), UInt256(1)], data: Array(memory[0..<70])),
+        ]
+        let payload = expected.flatMap { encode($0.address, $0.topics, $0.data) }
+        for tier in tiers {
+            let run = execute(code, tier: tier, extra: [(other, reverting)])
+            XCTAssertTrue(run.result.success)
+            let state = run.evm.state
+            XCTAssertEqual(state.logCount, 4)
+            XCTAssertEqual(state.logs, expected)
+            XCTAssertEqual(state.logPayload, payload)
+            XCTAssertEqual(state.logsHash(), keccak256(RLP.list(payload: payload)))
+        }
+    }
+
+    func testRevertedTransactionHasNoLogs() {
+        // LOG1 of 60 bytes, then REVERT: the whole payload is truncated.
+        for tier in tiers {
+            let run = execute("6001603c5fa1" + "5f5ffd", tier: tier)
+            XCTAssertFalse(run.result.success)
+            XCTAssertEqual(run.evm.state.logCount, 0)
+            XCTAssertEqual(run.evm.state.logs, [])
+            XCTAssertEqual(run.evm.state.logsHash(), keccak256([0xc0]))
+        }
+    }
+
+    func testLongPayloadHeader() {
+        // 300 LOG0s of 32 bytes: the payload needs a three-byte list header.
+        let code = String(repeating: "60205fa0", count: 300) + "00"
+        let entry = encode(target, [], [UInt8](repeating: 0, count: 32))
+        let run = execute(code, gas: 10_000_000)
+        XCTAssertTrue(run.result.success)
+        let payload = Array([[UInt8]](repeating: entry, count: 300).joined())
+        XCTAssertEqual(run.evm.state.logPayload, payload)
+        XCTAssertEqual(run.evm.state.logsHash(), keccak256(RLP.list(payload: payload)))
+    }
+}

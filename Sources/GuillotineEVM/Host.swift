@@ -36,7 +36,12 @@ extension EVM {
         let n = Int(size.w0)
         gas -= 6 * EVM.wordCount(n)
         if gas < 0 { return gas }
-        sp[-2] = n == 0 ? emptyCodeHash : keccak256(f.pointee.mem! + Int(offset.w0), n)
+        if n == 0 {
+            sp[-2] = emptyCodeHash
+        } else {
+            // The C side writes the digest straight into the stack slot as four native limbs.
+            cevm_keccak256_word(f.pointee.mem! + Int(offset.w0), n, UnsafeMutableRawPointer(sp - 2).assumingMemoryBound(to: UInt64.self))
+        }
         return gas
     }
 
@@ -256,16 +261,10 @@ extension EVM {
         let n = Int(size.w0)
         gas -= 8 * Int64(n)
         if gas < 0 { return gas }
-        withUnsafeTemporaryAllocation(of: UInt256.self, capacity: 4) { topics in
-            var i = 0
-            while i < topicCount {
-                topics[i] = sp[-3 - i]
-                i += 1
-            }
-            state.addLog(
-                f.pointee.address, topics: UnsafePointer(topics.baseAddress!), topicCount: topicCount,
-                data: n > 0 ? UnsafePointer(f.pointee.mem! + Int(offset.w0)) : nil, dataCount: n)
-        }
+        // Topics are read in place from the stack: topic i is sp[-3 - i].
+        state.addLog(
+            f.pointee.address, topics: UnsafePointer(sp - 3), topicCount: topicCount,
+            data: n > 0 ? UnsafePointer(f.pointee.mem! + Int(offset.w0)) : nil, dataCount: n)
         return gas
     }
 
