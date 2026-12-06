@@ -15,13 +15,24 @@ extension EVM {
     @inline(never)
     private func validateJump(_ f: UnsafeMutablePointer<Frame>, _ dest: Int) -> Bool {
         let code = f.pointee.code!.takeUnretainedValue()
-        let valid = code.validateJumpdest(dest)
+        let valid = code.validateJumpdest(dest, &jumpdestProofs)
         f.pointee.jumpdests = code.jumpdests
         return valid
     }
 
     @inline(never)
     func runTier0(_ f: UnsafeMutablePointer<Frame>) -> Exit {
+        tier0Loop(f, NoHook.self)
+    }
+
+    /// Tier 0 with the probe's step callback before every opcode.
+    @inline(never)
+    func runTier0Probed(_ f: UnsafeMutablePointer<Frame>) -> Exit {
+        tier0Loop(f, ProbeHook.self)
+    }
+
+    @inline(__always)
+    private func tier0Loop<H: ExecHook>(_ f: UnsafeMutablePointer<Frame>, _: H.Type) -> Exit {
         let code = f.pointee.codePtr
         let codeLen = UInt64(f.pointee.codeLen)
         let base = f.pointee.stackBase!
@@ -35,6 +46,7 @@ extension EVM {
 
         while true {
             let op = code[pc]
+            H.step(self, f, pc, op, gas, sp)
             let info = table[Int(op)]
             gas &-= Int64(info.gas)
             let height = sp - base

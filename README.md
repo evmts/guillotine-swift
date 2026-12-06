@@ -2,13 +2,19 @@
 
 An Ethereum Virtual Machine interpreter in Swift 6, built on the architecture of the Zig [Guillotine](https://github.com/evmts/guillotine) EVM.
 
+> [!IMPORTANT]
+> **guillotine-swift passes 100% of the official Ethereum state tests**: 66,652 / 66,652 EEST `tests@v21.0.3` cases, Frontier through Osaka.
+>
+> This repository is primarily a cross-language testbed that helps improve the official Zig Guillotine EVM, [evmts/guillotine](https://github.com/evmts/guillotine). We may make an exception for Swift and maintain it as a first-class port. Anyone is welcome to fork it.
+
 | | |
 |---|---|
 | Consensus | 66,652 / 66,652 EEST `tests@v21.0.3` state tests, Frontier to Osaka |
-| Parity | 90 / 90 workload and mode pairs match Zig on success, gas and output in each of 3 rounds |
-| Speed | Cloudflare Swift/Zig time before → after, warm 0.948× → 0.943× and cold 1.040× → 1.002× (median of 3 round geomeans) |
+| Parity | 270 / 270 workload, mode and round pairs match Zig on success, gas and output; 428 / 428 on each 214-workload `evm-hillclimb` suite |
+| Speed | Cloudflare, Swift time / Zig time, median of 3 round geomeans over 45 workloads: warm 0.873× (1.15× faster than Zig), cold 0.920× (1.09× faster) |
+| Tracing | `--trace` (EIP-3155 NDJSON) and `--trace-profile` (counters), no code on the timed path |
 
-The warm change was within run-to-run variation. Cold improved in all three rounds. See [benchmarks and methodology](BENCHMARKS.md) and the [performance and safety review](PERF_REVIEW.md).
+Against the previous revision in the same container, cold improved in all three rounds (1.000× to 0.920×). The warm change (0.890× to 0.873×) is within round-to-round variation. See [benchmarks and methodology](BENCHMARKS.md) and the [performance and safety review](PERF_REVIEW.md).
 
 ## Architecture
 
@@ -46,7 +52,7 @@ The warm change was within run-to-run variation. Cold improved in all three roun
 
 **Hot path.** The interpreter loops access a plain-data `Frame` through a raw pointer. Arithmetic handlers operate on values. Compilation, host calls, memory growth and crypto can allocate or perform reference counting. `UInt256` is a `@frozen` struct of four 64-bit limbs. Stacks and memory are per-depth slabs that are reused across calls.
 
-**State.** Accounts and storage slots live in open-addressing tables. Every change appends to a flat undo log. Warm addresses, warm slots, touched accounts and transient storage carry a transaction epoch, so starting a transaction resets them by incrementing a counter.
+**State.** Accounts live in an open-addressing table. Storage slots live in a dense array behind a bucket table and a 64-line direct-mapped memo. Every change appends to a flat undo log that refers to slots by index. Logs are RLP-encoded into one buffer as they are emitted. Warm addresses, warm slots, touched accounts and transient storage carry a transaction epoch, so starting a transaction resets them by incrementing a counter.
 
 **Precompiles.** `0x01` to `0x11` and `0x100` (P256VERIFY) are implemented in C (`Sources/CEvmDeps`) over libsecp256k1, blst, mcl, GMP and OpenSSL.
 
@@ -54,12 +60,13 @@ The warm change was within run-to-run variation. Cold improved in all three roun
 
 | Path | Contents |
 |---|---|
-| `Sources/GuillotineEVM` | `UInt256`, `State`, Tier 0 and Tier 1 interpreters, host operations, transaction processing, RLP, trie |
+| `Sources/GuillotineEVM` | `UInt256`, `State`, Tier 0 and Tier 1 interpreters, host operations, transaction processing, RLP, trie, execution probe |
 | `Sources/CEvmDeps` | C interop: Keccak-256, precompiles, 256-bit division, JSON |
 | `Sources/guillotine-swift-eest` | Parallel EEST state-test runner |
 | `Sources/guillotine-swift-bench` | Cross-EVM benchmark CLI |
 | `scripts/cf_run.sh` | Runs any command in a Cloudflare Container with the toolchain, deps and fixtures |
 | `scripts/bench_compare.py` | Parity and timing against the Zig `guillotine-compare` binary |
+| `scripts/trace_check.py` | Schema and consistency checks of `--trace` and `--trace-profile` output |
 
 ## Build and test
 
@@ -106,6 +113,29 @@ It prints one JSON line:
 ```
 
 `--mode warm` reuses one EVM, so analysis caches stay warm. `--mode cold` drops every cached analysis before each sample and times a fresh EVM. Both modes reuse the in-memory database, execute the transaction and roll back writes inside the timer. Cold includes machine initialization and excludes teardown. Every sample must reproduce the first run's success flag, gas used and output bytes, or the run reports `"status":"failed"`. `--engine guillotine-swift-baseline` and `--engine guillotine-swift-fused` pin the tier.
+
+## Trace and profile
+
+Both flags follow the fleet-wide tracing standard, so any two Guillotine ports can be diffed.
+
+```sh
+# EIP-3155 step trace: one JSON line per opcode, then a summary line. `-` writes to stdout.
+guillotine-swift-bench --workload <path.json> --engine guillotine-swift --trace trace.ndjson
+
+# Timed samples in the requested mode, then a JSON profile of execution counters.
+guillotine-swift-bench --workload <path.json> --engine guillotine-swift --mode warm --trace-profile profile.json
+```
+
+```json
+{"step":0,"pc":0,"op":96,"opName":"PUSH1","gas":978932,"gasCost":3,"depth":1,"stack":[],"memSize":0,"refund":0,"tier":0}
+{"summary":true,"engine":"guillotine-swift","workload":"counter","success":true,"gas_used":43363,"output_hex":"0x","steps":97}
+```
+
+`--trace` runs the transaction once on Tier 0, so every opcode produces a line before it executes. `stack` lists words from bottom to top. `gasCost` is exact: static gas plus memory expansion, cold access and copy costs, and for a call or create that starts a frame, the gas passed to it. For a call that completes without a frame (a precompile, an account without code, a failed depth or balance check) it is the net gas the opcode consumed.
+
+`--trace-profile` reports `wall_ns` as the median of the ordinary timed samples. Two further passes then collect counters. One instrumented pass in the requested mode and tier policy counts Tier 0 opcodes, Tier 1 dispatches by handler (`top_fusions`), promotions, compiled blocks, compile time and JUMPDEST proofs. One Tier 0 pass counts every opcode and opcode trigram (`total_evm_ops`, `top_opcodes`, `top_trigrams`, and the SLOAD, SSTORE, TLOAD, TSTORE, KECCAK256, call, create and log counts). `tier1_ops` is `total_evm_ops` minus `tier0_ops`. `precompile_calls` counts CALL-family opcodes whose target is an active precompile, plus a transaction sent straight to one. `total_dispatches` adds Tier 0 opcodes to all dispatched Tier 1 schedule items, block headers and links included.
+
+Tracing adds no code to the timed path. The frame driver and both interpreter loops are generic over a hook type. `EVM.transact` and `EVM.simulate` use the specialization whose hooks are empty. `EVM.transactProbed` and `EVM.simulateProbed` use the instrumented one and report to `EVM.probe`. The only additions to the shared code are two integer increments, in the block compiler and in the JUMPDEST decoder. `scripts/trace_check.py` validates both outputs for every workload.
 
 ## Use the library
 

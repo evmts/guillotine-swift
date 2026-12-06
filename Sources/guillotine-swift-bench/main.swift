@@ -7,6 +7,9 @@ import GuillotineEVM
 // Loads one canonical workload JSON, executes its transaction in-process, verifies that
 // every sample reproduces the first run exactly (success, gas used, output bytes), and
 // prints one JSON line of timings to stdout.
+//
+// `--trace <path|->` instead runs the transaction once and writes an EIP-3155 step trace.
+// `--trace-profile <path|->` adds a JSON profile of execution counters after the timed samples.
 
 struct Options {
     var workload = ""
@@ -16,6 +19,8 @@ struct Options {
     var minSamples = 15
     var maxSamples = 200
     var targetMs: UInt64 = 1500
+    var trace: String?
+    var traceProfile: String?
 }
 
 func die(_ message: String) -> Never {
@@ -47,6 +52,8 @@ func parseOptions() -> Options {
             options.minSamples = number(arg)
             options.maxSamples = options.minSamples
         case "--target-ms": options.targetMs = UInt64(number(arg))
+        case "--trace": options.trace = value(arg)
+        case "--trace-profile": options.traceProfile = value(arg)
         default: die("unknown argument \(arg)")
         }
     }
@@ -55,6 +62,7 @@ func parseOptions() -> Options {
     if options.mode != "warm" && options.mode != "cold" { die("--mode must be warm or cold") }
     let engines = ["guillotine-swift", "guillotine-swift-baseline", "guillotine-swift-fused"]
     if !engines.contains(options.engine) { die("unknown engine \(options.engine)") }
+    if options.trace != nil && options.traceProfile != nil { die("--trace and --trace-profile are exclusive") }
     return options
 }
 
@@ -178,15 +186,62 @@ func main() {
         exit(0)
     }
 
+    if let path = options.trace {
+        writeTrace(path: path, evm: makeEVM(), tx: tx, engine: options.engine, workload: name)
+        return
+    }
+
     let isCold = options.mode == "cold"
     let machine = makeEVM()
+
+    /// Writes the `--trace-profile` object. The timed samples are over: one instrumented pass
+    /// in the requested mode and tier policy counts tiers, dispatches and compilation, then one
+    /// Tier 0 pass counts every opcode.
+    func writeProfile(success: Bool, gasUsed: UInt64, output: [UInt8], wallNs: UInt64, samples: Int) {
+        guard let path = options.traceProfile else { return }
+        var profile = Profile()
+        profile.engine = options.engine
+        profile.workload = name
+        profile.hardfork = forkName
+        profile.mode = options.mode
+        profile.success = success
+        profile.gasUsed = gasUsed
+        profile.output = output
+        profile.wallNs = wallNs
+        profile.samples = samples
+        if isCold { state.resetCodeCaches() }
+        let tiered = isCold ? makeEVM() : machine
+        let blocks = tiered.compiledBlocks
+        let proofs = tiered.jumpdestProofs
+        tiered.probe = profile.tiered
+        let tieredResult = tiered.simulateProbed(tx)
+        tiered.probe = nil
+        profile.blocksCompiled = tiered.compiledBlocks - blocks
+        profile.jumpdestProofs = tiered.jumpdestProofs - proofs
+        let census = makeEVM()
+        census.tierPolicy = .baseline
+        profile.census.census = true
+        census.probe = profile.census
+        let censusResult = census.simulateProbed(tx)
+        for (pass, evm, result) in [("tiered", tiered, tieredResult), ("census", census, censusResult)] {
+            if result.success != success || result.gasUsed != gasUsed || Array(evm.output) != output {
+                die("instrumented \(pass) pass diverged from the timed run")
+            }
+        }
+        let out = OutputFile(path: path)
+        out.append(profile.json())
+        out.finish()
+    }
 
     // Preflight: the reference result every later run must reproduce.
     let preflightStart = nowNs()
     let preflight = machine.simulate(tx)
     let preflightNs = nowNs() - preflightStart
     if let error = preflight.error { emitFailure(0, 0, "invalid transaction: \(error.rawValue)") }
-    if !preflight.success { emitFailure(preflight.gasUsed, preflight.outputCount, "preflight execution reverted or failed") }
+    if !preflight.success {
+        writeProfile(success: false, gasUsed: preflight.gasUsed, output: Array(machine.output), wallNs: preflightNs, samples: 1)
+        emitFailure(preflight.gasUsed, preflight.outputCount, "preflight execution reverted or failed")
+    }
     let refGas = preflight.gasUsed
     let refOutput = Array(machine.output)
 
@@ -251,7 +306,9 @@ func main() {
     line += ",\"warmup_runs\":\(warmupRuns),\"sample_count\":\(n),\"min_ns\":\(f2(Double(sorted[0]))),\"max_ns\":\(f2(Double(sorted[n - 1])))"
     line += ",\"p25_ns\":\(f2(p25)),\"p75_ns\":\(f2(p75)),\"iqr_ns\":\(f2(p75 - p25)),\"mgas_per_sec\":\(f2(mgas))"
     line += ",\"samples_ns\":[\(samples.map(String.init).joined(separator: ","))]}"
-    print(line)
+    writeProfile(success: true, gasUsed: refGas, output: refOutput, wallNs: UInt64(median.rounded()), samples: n)
+    // A profile on standard output replaces the timing line.
+    if options.traceProfile != "-" { print(line) }
 }
 
 main()

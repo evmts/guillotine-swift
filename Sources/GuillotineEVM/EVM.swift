@@ -152,6 +152,12 @@ public final class EVM {
     /// the block is compiled.
     public var coldArrivals = 1
 
+    /// Tier 1 blocks compiled and JUMPDEST validations that had to decode bytecode, since creation.
+    public internal(set) var compiledBlocks: UInt64 = 0
+    public internal(set) var jumpdestProofs: UInt64 = 0
+    /// Receives steps and counters from `transactProbed` and `simulateProbed` only.
+    public var probe: ExecutionProbe?
+
     /// Output of the last transaction (valid until the next one).
     var outputBuf: UnsafeMutablePointer<UInt8>?
     var outputCap = 0
@@ -315,24 +321,31 @@ public final class EVM {
     }
 
     /// Runs the frame at `start` to completion, including every nested call, without native recursion.
-    func runFrames(_ start: Int) -> Exit {
+    @inline(__always)
+    func runFrames<H: ExecHook>(_ start: Int, _: H.Type) -> Exit {
         var depth = start
         while true {
             let f = frames + depth
-            let exit = f.pointee.schedule != nil ? runTier1(f) : runTier0(f)
+            let exit = f.pointee.schedule != nil ? H.run1(self, f) : H.run0(self, f)
             if exit == .call {
                 depth += 1
+                H.frameWillStart(self, frames + depth)
                 selectTier(frames + depth)
+                H.frameDidStart(self, frames + depth)
                 continue
             }
             if exit == .promote {
+                H.promoted(self)
+                H.slowEnter(self)
                 promote(f)
+                H.slowLeave(self)
                 continue
             }
             if exit == .demote {
                 demote(f)
                 continue
             }
+            H.frameExit(self, f, exit)
             if depth == start { return exit }
             finishChild(f, frames + (depth - 1), exit)
             depth -= 1

@@ -166,6 +166,24 @@ extension EVM {
 
     /// Validates and executes `tx` against the state, charging fees and paying the coinbase.
     public func transact(_ tx: Transaction) -> TxResult {
+        execute(tx, NoHook.self)
+    }
+
+    /// `transact` on the instrumented interpreter: reports steps and counters to `probe`, which must be set.
+    public func transactProbed(_ tx: Transaction) -> TxResult {
+        precondition(probe != nil, "transactProbed requires EVM.probe")
+        return execute(tx, ProbeHook.self)
+    }
+
+    /// `simulate` on the instrumented interpreter.
+    public func simulateProbed(_ tx: Transaction) -> TxResult {
+        let result = transactProbed(tx)
+        state.revert(to: Snapshot(journal: 0, logs: 0, logData: 0, refund: 0))
+        return result
+    }
+
+    @inline(__always)
+    private func execute<H: ExecHook>(_ tx: Transaction, _: H.Type) -> TxResult {
         var result = TxResult()
         outputLen = 0
         state.beginTransaction()
@@ -284,6 +302,7 @@ extension EVM {
             }
             let precompile = precompileID(to)
             if precompile != 0 {
+                H.precompileTransaction(self, precompile)
                 if framesReady == 0 { prepareFrame(0) }
                 let f = frames
                 f.pointee.ret = nil
@@ -310,8 +329,10 @@ extension EVM {
                 exit = tx.data.withUnsafeBufferPointer { data -> Exit in
                     f.pointee.input = data.baseAddress
                     f.pointee.inputLen = data.count
+                    H.frameWillStart(self, f)
                     selectTier(f)
-                    return runFrames(0)
+                    H.frameDidStart(self, f)
+                    return runFrames(0, H.self)
                 }
                 gasLeft = exit == .error ? 0 : f.pointee.gas
                 if exit == .ret || exit == .revert {
@@ -342,8 +363,10 @@ extension EVM {
                 f.pointee.caller = tx.sender
                 f.pointee.value = tx.value
                 f.pointee.isStatic = false
+                H.frameWillStart(self, f)
                 selectTier(f)
-                exit = runFrames(0)
+                H.frameDidStart(self, f)
+                exit = runFrames(0, H.self)
                 if exit == .stop || exit == .ret {
                     let count = exit == .ret ? f.pointee.outSize : 0
                     let code: UnsafePointer<UInt8>? = count > 0 ? UnsafePointer(f.pointee.mem! + f.pointee.outOffset) : nil

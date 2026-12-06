@@ -30,5 +30,6 @@ for tier in adaptive baseline fused; do
     grep -qx 'EEST SUMMARY: passed=66652 failed=0 total=66652' "/tmp/$tier.log"
     grep -q '^files=10693 skipped_unsupported_forks=16907 ' "/tmp/$tier.log"
 done
+python3 scripts/trace_check.py --bench .build/release/guillotine-swift-bench --workloads /tmp/workloads --expect-workloads 45
 python3 scripts/bench_compare.py --workloads /tmp/workloads --swift .build/release/guillotine-swift-bench \
     --zig /tmp/bins/guillotine-compare --rounds 3 --expect-workloads 45 --json /tmp/comparison.json "$@"

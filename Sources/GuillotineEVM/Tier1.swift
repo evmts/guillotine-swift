@@ -751,7 +751,8 @@ extension EVM {
                     if let fused {
                         e.account(opcode)
                         e.account(follower)
-                        e.emit(fused)
+                        // `a` is unused by these handlers; 1 tells the probe a SWAP1 was fused in.
+                        e.emit(fused, a: 1)
                         pc += 2
                         continue
                     }
@@ -833,6 +834,7 @@ extension EVM {
         if marks > 0 {
             for mark in scratchMarks { schedule.insert(Int(mark.0), base + Int(mark.1)) }
         }
+        compiledBlocks &+= UInt64(1 + marks)
         return base
     }
 
@@ -870,7 +872,7 @@ extension EVM {
         let schedule = f.pointee.schedule!.takeUnretainedValue()
         if pc >= code.count || code.ptr[pc] != 0x5B { return 0 }
         if let entry = schedule.lookup(pc) { return UInt(bitPattern: entry) }
-        if !code.validateJumpdest(pc) { return 0 }
+        if !code.validateJumpdest(pc, &jumpdestProofs) { return 0 }
         if shouldDemote(f, schedule, pc) { return 1 }
         return UInt(bitPattern: compile(code, schedule, from: pc))
     }
@@ -948,6 +950,17 @@ extension EVM {
     /// home slot. Before a slow-path helper reads the stack, `top` is flushed to `sp[-1]`.
     @inline(never)
     func runTier1(_ f: UnsafeMutablePointer<Frame>) -> Exit {
+        tier1Loop(f, NoHook.self)
+    }
+
+    /// Tier 1 with the probe's dispatch counter and compile timer.
+    @inline(never)
+    func runTier1Probed(_ f: UnsafeMutablePointer<Frame>) -> Exit {
+        tier1Loop(f, ProbeHook.self)
+    }
+
+    @inline(__always)
+    private func tier1Loop<H: ExecHook>(_ f: UnsafeMutablePointer<Frame>, _: H.Type) -> Exit {
         let base = f.pointee.stackBase!
         var ip = f.pointee.ip!
         var sp = f.pointee.sp
@@ -960,6 +973,7 @@ extension EVM {
             // breaks out to the shared block entry below, which saves one dispatch per jump.
             inner: while true {
                 let item = ip.pointee
+                H.dispatch(self, item)
                 switch item.op {
                 case .block:
                     gas &-= Int64(item.b)
@@ -1221,7 +1235,9 @@ extension EVM {
                     if let entry = f.pointee.schedule.unsafelyUnwrapped._withUnsafeGuaranteedRef({ $0.lookup(pc) }) {
                         ip = entry
                     } else {
+                        H.slowEnter(self)
                         let bits = blockEntry(f, pc)
+                        H.slowLeave(self)
                         if bits <= 1 {
                             if bits == 0 { return halt1(f) }
                             sp[-1] = top
@@ -1244,7 +1260,9 @@ extension EVM {
                         if let entry = f.pointee.schedule.unsafelyUnwrapped._withUnsafeGuaranteedRef({ $0.lookup(pc) }) {
                             ip = entry
                         } else {
+                            H.slowEnter(self)
                             let bits = blockEntry(f, pc)
+                            H.slowLeave(self)
                             if bits <= 1 {
                                 if bits == 0 { return halt1(f) }
                                 sp[-1] = top
@@ -1386,7 +1404,9 @@ extension EVM {
                 case .jumpStatic:
                     var target = UInt(truncatingIfNeeded: item.imm)
                     if item.a == 0 {
+                        H.slowEnter(self)
                         target = linkJump(f, ip)
+                        H.slowLeave(self)
                         if target <= 1 {
                             if target == 0 { return halt1(f) }
                             sp[-1] = top
@@ -1404,7 +1424,9 @@ extension EVM {
                     if !condition.isZero {
                         var target = UInt(truncatingIfNeeded: item.imm)
                         if item.a == 0 {
+                            H.slowEnter(self)
                             target = linkJump(f, ip)
+                            H.slowLeave(self)
                             if target <= 1 {
                                 if target == 0 { return halt1(f) }
                                 sp[-1] = top
@@ -1425,7 +1447,10 @@ extension EVM {
                     ip = UnsafeMutablePointer<DispatchItem>(bitPattern: UInt(truncatingIfNeeded: item.imm)).unsafelyUnwrapped
                     break inner
                 case .fall:
-                    guard let entry = continuation(f, ip) else {
+                    H.slowEnter(self)
+                    let resumed = continuation(f, ip)
+                    H.slowLeave(self)
+                    guard let entry = resumed else {
                         sp[-1] = top
                         f.pointee.sp = sp
                         f.pointee.gas = gas
@@ -1494,7 +1519,9 @@ extension EVM {
                     if condition.isZero {
                         var target = UInt(truncatingIfNeeded: item.imm)
                         if item.a == 0 {
+                            H.slowEnter(self)
                             target = linkJump(f, ip)
+                            H.slowLeave(self)
                             if target <= 1 {
                                 if target == 0 { return halt1(f) }
                                 sp[-1] = top
@@ -1513,7 +1540,9 @@ extension EVM {
                     if taken {
                         var target = UInt(truncatingIfNeeded: item.imm)
                         if item.a == 0 {
+                            H.slowEnter(self)
                             target = linkJump(f, ip)
+                            H.slowLeave(self)
                             if target <= 1 {
                                 if target == 0 { return halt1(f) }
                                 sp[-1] = top
@@ -1532,7 +1561,9 @@ extension EVM {
                     if taken {
                         var target = UInt(truncatingIfNeeded: item.imm)
                         if item.a == 0 {
+                            H.slowEnter(self)
                             target = linkJump(f, ip)
+                            H.slowLeave(self)
                             if target <= 1 {
                                 if target == 0 { return halt1(f) }
                                 sp[-1] = top
@@ -1551,7 +1582,9 @@ extension EVM {
                     if taken {
                         var target = UInt(truncatingIfNeeded: item.imm)
                         if item.a == 0 {
+                            H.slowEnter(self)
                             target = linkJump(f, ip)
+                            H.slowLeave(self)
                             if target <= 1 {
                                 if target == 0 { return halt1(f) }
                                 sp[-1] = top
@@ -1571,7 +1604,9 @@ extension EVM {
                     if second != 0 && (second == 1 ? top : sp[-second]) < rhs {
                         var target = UInt(truncatingIfNeeded: item.imm)
                         if item.a == 0 {
+                            H.slowEnter(self)
                             target = linkJump(f, ip)
+                            H.slowLeave(self)
                             if target <= 1 {
                                 if target == 0 { return halt1(f) }
                                 sp[-1] = top
@@ -1588,7 +1623,9 @@ extension EVM {
                     if (item.b == 1 ? top : sp[-Int(item.b)]).isZero {
                         var target = UInt(truncatingIfNeeded: item.imm)
                         if item.a == 0 {
+                            H.slowEnter(self)
                             target = linkJump(f, ip)
+                            H.slowLeave(self)
                             if target <= 1 {
                                 if target == 0 { return halt1(f) }
                                 sp[-1] = top
@@ -1605,7 +1642,9 @@ extension EVM {
                     if !(item.b == 1 ? top : sp[-Int(item.b)]).isZero {
                         var target = UInt(truncatingIfNeeded: item.imm)
                         if item.a == 0 {
+                            H.slowEnter(self)
                             target = linkJump(f, ip)
+                            H.slowLeave(self)
                             if target <= 1 {
                                 if target == 0 { return halt1(f) }
                                 sp[-1] = top

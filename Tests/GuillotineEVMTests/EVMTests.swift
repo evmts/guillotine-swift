@@ -357,7 +357,9 @@ final class EVMTests: XCTestCase {
         XCTAssertNil(schedule.lookup(4))
         // The jump target compiles on demand: JUMPDEST + 2 PUSH + ADD + ISZERO + PUSH + JUMPI.
         // The unit ends at the JUMPI; its fall-through is a stub until execution gets there.
-        XCTAssertTrue(code.validateJumpdest(4))
+        var proofs: UInt64 = 0
+        XCTAssertTrue(code.validateJumpdest(4, &proofs))
+        XCTAssertEqual(proofs, 1)
         let target = evm.compile(code, schedule, from: 4)
         let ops = (0..<4).map { target[$0].op }
         XCTAssertEqual(ops, [.block, .pushSmall, .addImm, .iszeroJumpi])
@@ -379,7 +381,8 @@ final class EVMTests: XCTestCase {
         // 0x5B bytes inside PUSH data are not destinations, wherever the scan starts.
         let code = Code(hexToBytes("7f" + String(repeating: "5b", count: 32) + "5b" + "615b5b" + "5b" + "60" + "5b" + "5b00")!)
         var valid = [Int]()
-        for pc in 0..<code.count where code.validateJumpdest(pc) { valid.append(pc) }
+        var proofs: UInt64 = 0
+        for pc in 0..<code.count where code.validateJumpdest(pc, &proofs) { valid.append(pc) }
         XCTAssertEqual(valid, [33, 37, 40])
         // Agrees with a full scan on a contract with many PUSH32 runs.
         var bytes = [UInt8]()
@@ -397,7 +400,7 @@ final class EVMTests: XCTestCase {
         }
         let big = Code(bytes)
         var found = [Int]()
-        for pc in stride(from: bytes.count - 1, through: 0, by: -1) where big.validateJumpdest(pc) { found.append(pc) }
+        for pc in stride(from: bytes.count - 1, through: 0, by: -1) where big.validateJumpdest(pc, &proofs) { found.append(pc) }
         XCTAssertEqual(found.reversed(), expected)
     }
 

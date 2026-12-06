@@ -78,11 +78,12 @@ public final class Code {
     /// Validates locally instead of scanning the whole contract: it steps back to a position
     /// that provably starts an instruction, then decodes forward to `target`. Valid
     /// destinations are cached in the bitmap. Falls back to a full scan when no such
-    /// position is found within 64 steps.
-    func validateJumpdest(_ target: Int) -> Bool {
+    /// position is found within 64 steps. `proofs` counts the validations that had to decode.
+    func validateJumpdest(_ target: Int, _ proofs: inout UInt64) -> Bool {
         if target >= count || ptr[target] != 0x5B { return false }
         if marked(target) { return true }
         if jumpdestsComplete { return false }
+        proofs &+= 1
         let map = jumpdests ?? allocateJumpdests()
         var boundary = target
         var steps = 0
