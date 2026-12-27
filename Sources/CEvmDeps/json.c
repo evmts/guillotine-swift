@@ -12,6 +12,7 @@ int cevm_json_is_obj(const cevm_json_val *v) { return yyjson_is_obj((yyjson_val 
 int cevm_json_is_arr(const cevm_json_val *v) { return yyjson_is_arr((yyjson_val *)v); }
 int cevm_json_is_str(const cevm_json_val *v) { return yyjson_is_str((yyjson_val *)v); }
 int cevm_json_is_num(const cevm_json_val *v) { return yyjson_is_num((yyjson_val *)v); }
+int cevm_json_is_uint(const cevm_json_val *v) { return yyjson_is_uint((yyjson_val *)v); }
 int cevm_json_is_bool(const cevm_json_val *v) { return yyjson_is_bool((yyjson_val *)v); }
 const cevm_json_val *cevm_json_get(const cevm_json_val *v, const char *key) {
     return (const cevm_json_val *)yyjson_obj_get((yyjson_val *)v, key);

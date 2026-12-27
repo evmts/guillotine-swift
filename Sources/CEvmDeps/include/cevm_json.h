@@ -19,6 +19,7 @@ int cevm_json_is_obj(const cevm_json_val *v);
 int cevm_json_is_arr(const cevm_json_val *v);
 int cevm_json_is_str(const cevm_json_val *v);
 int cevm_json_is_num(const cevm_json_val *v);
+int cevm_json_is_uint(const cevm_json_val *v);
 int cevm_json_is_bool(const cevm_json_val *v);
 
 /// Member `key` of object `v`, or NULL when `v` is not an object or has no such member.

@@ -527,6 +527,19 @@ extension EVMTests {
         XCTAssertEqual(value, .one)
     }
 
+    func testJSONUInt64RequiresUnsignedInteger() throws {
+        let bytes = #"{"zero":0,"max":18446744073709551615,"invalid":[-1,1.5,18446744073709551616,"42",true,null]}"#.utf8
+        let root = try XCTUnwrap(JSONDocument(Array(bytes))).root
+        XCTAssertEqual(root["zero"].uint64, 0)
+        XCTAssertEqual(root["max"].uint64, UInt64.max)
+        XCTAssertNil(root["missing"].uint64)
+        let invalid = root["invalid"].array
+        XCTAssertEqual(invalid.count, 6)
+        for (index, item) in invalid.enumerated() {
+            XCTAssertNil(item.uint64, "invalid[\(index)]")
+        }
+    }
+
     func testEscapedJSONAndMalformedRLP() {
         let child = JSONDocument(Array(#"{"a":[42]}"#.utf8))!.root["a"].array[0]
         XCTAssertEqual(child.uint64, 42)

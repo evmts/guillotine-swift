@@ -20,8 +20,9 @@ public struct JSON {
         return String(decoding: UnsafeRawBufferPointer(start: chars, count: length), as: UTF8.self)
     }
 
+    /// Only an unsigned integer literal that fits in UInt64 is accepted.
     public var uint64: UInt64? {
-        cevm_json_is_num(value) != 0 ? cevm_json_u64(value) : nil
+        cevm_json_is_uint(value) != 0 ? cevm_json_u64(value) : nil
     }
 
     public var bool: Bool? {
