@@ -195,6 +195,24 @@ final class EVMTests: XCTestCase {
         }
     }
 
+    func testCaughtChildRevertRollsBackOnlyChildWrites() {
+        // Write slot 0 before CALL and slot 1 afterwards. Return the CALL flag.
+        let dd = "73dddddddddddddddddddddddddddddddddddddddd"
+        let parent = "60075f555f5f5f5f5f" + dd + "5af1602a6001555f5260205ff3"
+        // Both children write 1 to their own slot 0. Only the first commits.
+        for tier in tiers {
+            for (child, expected) in [("60015f5500", UInt256.one), ("60015f555f5ffd", .zero)] {
+                let run = execute(parent, tier: tier, extra: [(other, child)])
+                XCTAssertTrue(run.result.success)
+                XCTAssertEqual(run.output.count, 32)
+                XCTAssertEqual(word(run), expected)
+                XCTAssertEqual(run.evm.state.storageValue(other, .zero), expected)
+                XCTAssertEqual(run.evm.state.storageValue(target, .zero), UInt256(7))
+                XCTAssertEqual(run.evm.state.storageValue(target, .one), UInt256(42))
+            }
+        }
+    }
+
     func testDelegateCallUsesCallerStorage() {
         let writes = "602a5f5500"
         let dd = "73dddddddddddddddddddddddddddddddddddddddd"
