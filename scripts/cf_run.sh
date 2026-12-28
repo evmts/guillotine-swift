@@ -39,13 +39,13 @@ BUILD_URL=$("$CFBOX" sign --hours 24 cache/guillotine-swift-build.tzst)
 export DEBIAN_FRONTEND=noninteractive
 apt-get update -qq && apt-get install -y -qq binutils libc6-dev libcurl4-openssl-dev libedit2 libgcc-12-dev libgmp-dev libpython3-dev libsqlite3-0 libssl-dev libstdc++-12-dev libxml2-dev libncurses6 pkg-config tzdata zstd > /dev/null
 mkdir -p /opt /tmp/eest /tmp/bins /tmp/hillclimb
-curl -fsS "$SWIFT_URL" | zstd -dcq | tar -xf - -C /opt &
+bash /work/scripts/bootstrap.sh swift &
 P0=$!
-curl -fsS "$DEPS_URL" | zstd -dcq | tar -xf - -C /opt &
+bash /work/scripts/bootstrap.sh deps &
 P1=$!
 P2=""; P3=""; P4=""; P5=""; P6=""
 if [[ "$NEED_EEST" == "1" ]]; then
-  curl -fsS "$EEST_URL" | zstd -dcq | tar -xf - -C /tmp/eest &
+  bash /work/scripts/bootstrap.sh eest &
   P2=$!
 fi
 if [[ "$NEED_BENCH" == "1" ]]; then

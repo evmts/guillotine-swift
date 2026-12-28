@@ -87,6 +87,18 @@ Linux Cloudflare Containers remain available for CI and full 66,652-case EEST ve
 ./scripts/cf_run.sh "swift build -c release && swift test"
 ```
 
+When a Swift, native dependency or state fixture archive is missing, Cloudflare
+uses checksum-verified upstream downloads. To verify the JUMPDEST decoder, run
+
+```sh
+./scripts/cf_run.sh 'apt-get install -y python3-z3 && /usr/bin/python3 scripts/prove_jumpdest.py && python3 scripts/check_jumpdest.py'
+```
+
+The solver checks three arithmetic properties of the local walk and bitmap with
+two negative controls. The mutation runner builds a temporary copy and checks
+that all three incorrect decoders fail the Swift tests. These tests cover the
+64-step fallback, cached answers and conditional jumps across all PUSH widths.
+
 ## Run the state tests
 
 ```sh
