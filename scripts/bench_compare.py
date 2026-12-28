@@ -23,11 +23,17 @@ def run(binary, workload, engine, mode, args):
     line = proc.stdout.strip()
     try:
         result = json.loads(line)
-        if (proc.returncode or not isinstance(result, dict) or result.get("status") != "ok"
+        if proc.returncode or not isinstance(result, dict):
+            return {"status": "failed", "reason": (proc.stderr or line)[-300:], "exit": proc.returncode}
+        count = result.get("sample_count" if engine == "guillotine" else "samples")
+        if (result.get("status") != "ok"
+                or type(count) is not int or not args.min_samples <= count <= args.max_samples
+                or not isinstance(result.get("workload"), str) or not result["workload"]
+                or not isinstance(result.get("hardfork"), str) or not result["hardfork"]
                 or result.get("engine") != engine or result.get("mode") != mode
                 or result.get("success") is not True or type(result.get("gas_used")) is not int
                 or not isinstance(result.get("output_hex"), str)
-                or not isinstance(result.get("median_ns"), (float, int))
+                or type(result.get("median_ns")) not in (float, int)
                 or not 0 < result["median_ns"] < math.inf):
             return {"status": "failed", "reason": (proc.stderr or line)[-300:], "exit": proc.returncode}
         return result
@@ -65,6 +71,11 @@ def main():
     if args.rounds < 1:
         p.error("--rounds must be positive")
     engines = args.engines.split(",")
+    allowed = {"guillotine-swift", "guillotine-swift-baseline", "guillotine-swift-fused"}
+    if not set(engines) <= allowed or len(engines) != len(set(engines)):
+        p.error("--engines must select distinct Swift engines: " + ", ".join(sorted(allowed)))
+    if not 0 < args.min_samples <= args.max_samples or args.warmup < 0 or args.target_ms < 0:
+        p.error("require 0 < min-samples <= max-samples and nonnegative warmup and target-ms")
     binaries = {engine: (args.swift, engine) for engine in engines}
     if args.before:
         engines.append("before")
@@ -113,6 +124,8 @@ def main():
                 print(f"| {name} | {zig.get('gas_used')} | {parity} | {zig.get('median_ns', 0):.0f} |" + "".join(cells))
                 sys.stdout.flush()
             for engine in engines:
+                if len(ratios[engine]) != len(names):
+                    continue
                 print(f"\ngeomean {engine} / zig ({mode}): {geomean(ratios[engine]):.3f}x over {len(ratios[engine])} workloads")
         print(f"ROUND SUMMARY: round={rep + 1} pairs={len(rows) // ((rep + 1) * len(engines))} comparisons={len(rows) // (rep + 1)} mismatches={mismatches - previous}")
     print(f"\nPARITY SUMMARY: workloads={len(names)} mismatches={mismatches}")
