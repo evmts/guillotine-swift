@@ -1,0 +1,15 @@
+{
+  "README.md": [
+    "Tests/CEvmDepsTests/KeccakTests.swift",
+    "Tests/CEvmDepsTests/PrecompileTests.swift",
+    "Tests/GuillotineEVMTests/DocumentationTests.swift",
+    "Tests/GuillotineEVMTests/EVMTests.swift",
+    "Tests/GuillotineEVMTests/JumpdestTests.swift",
+    "Tests/GuillotineEVMTests/OpcodeDispatchTests.swift",
+    "Tests/GuillotineEVMTests/ProbeTests.swift",
+    "Tests/GuillotineEVMTests/StackFusionTests.swift",
+    "Tests/GuillotineEVMTests/TransactionBoundaryTests.swift",
+    "Tests/GuillotineEVMTests/UInt256Tests.swift",
+    "Tests/GuillotineEVMTests/WireFormatTests.swift"
+  ]
+}

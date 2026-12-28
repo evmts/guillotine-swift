@@ -195,3 +195,15 @@ Supported: Frontier, Homestead, Tangerine Whistle, Spurious Dragon, Byzantium, C
 ## License
 
 MIT. See [LICENSE](LICENSE).
+
+## Checking documented behavior
+
+The [library example test](Tests/GuillotineEVMTests/DocumentationTests.swift) executes the bytecode from the example with the public API. It checks that simulation preserves the state root, a transaction changes it, and the 32 output bytes encode 42. The [opcode tests](Tests/GuillotineEVMTests/OpcodeDispatchTests.swift) compare gas use across execution tiers for each opcode and fork. The [transaction tests](Tests/GuillotineEVMTests/TransactionBoundaryTests.swift) also check that rejecting an invalid envelope leaves state unchanged.
+
+Run the selected checks in a Cloudflare Container from the repository root.
+
+```sh
+./scripts/cf_run.sh 'swift build -c release && swift test'
+```
+
+Update this page in the same change as a [linked test](.smithers/doc-tests.json). The [Smithers check](https://github.com/smithersai/action/blob/201f5da6e2334d60b13ad220f33c391a5403cbab/docs/impact.md) on GitHub checks that dependency. Compilation and test execution stay in Cloudflare.
