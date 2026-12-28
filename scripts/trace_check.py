@@ -42,6 +42,20 @@ def run(cmd):
     return proc.stdout
 
 
+def check_sample_bounds(base):
+    for args, expected in [
+        (["--min-samples", "0", "--target-ms", "0"], "--min-samples must be positive"),
+        (["--min-samples", "2", "--max-samples", "1"], "--min-samples exceeds --max-samples"),
+        (["--target-ms", "18446744073710"], "--target-ms is too large"),
+    ]:
+        proc = subprocess.run(base + args, capture_output=True, text=True)
+        if proc.returncode != 1 or proc.stdout or expected not in proc.stderr:
+            raise SystemExit(f"unexpected result for {args}: {proc}")
+    single = json.loads(run(base + ["--min-samples", "1", "--max-samples", "1", "--target-ms", "0"]))
+    if single.get("sample_count") != 1:
+        raise SystemExit(f"expected one sample, got {single}")
+
+
 def check_trace(path, ref, engine, max_steps):
     expected = 0
     summary = None
@@ -165,6 +179,8 @@ def main():
         for name in names:
             workload = os.path.join(args.workloads, name)
             base = [args.bench, "--workload", workload, "--engine", args.engine]
+            if name == names[0]:
+                check_sample_bounds(base)
             ref = json.loads(run(base + ["--mode", "warm"] + fast))
             if ref.get("status") != "ok":
                 raise SystemExit(f"{name}: plain run failed: {ref}")

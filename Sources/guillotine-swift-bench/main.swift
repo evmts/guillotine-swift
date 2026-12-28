@@ -58,7 +58,10 @@ func parseOptions() -> Options {
         }
     }
     if options.workload.isEmpty { die("missing --workload") }
+    if options.minSamples == 0 { die("--min-samples must be positive") }
     if options.maxSamples == 0 { die("--max-samples must be positive") }
+    if options.minSamples > options.maxSamples { die("--min-samples exceeds --max-samples") }
+    if options.targetMs > UInt64.max / 1_000_000 { die("--target-ms is too large") }
     if options.mode != "warm" && options.mode != "cold" { die("--mode must be warm or cold") }
     let engines = ["guillotine-swift", "guillotine-swift-baseline", "guillotine-swift-fused"]
     if !engines.contains(options.engine) { die("unknown engine \(options.engine)") }
