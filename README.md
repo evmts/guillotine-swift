@@ -156,8 +156,17 @@ Tracing adds no code to the timed path. The frame driver and both interpreter lo
 
 ## Use the library
 
+After building the native dependencies, add the `GuillotineEVM` product to a SwiftPM executable target. Paste this example into its `main.swift`. The contract stores 42 at memory offset zero and returns the full 32-byte word.
+
 ```swift
 import GuillotineEVM
+
+let sender = Address(word: UInt256(0x1000))
+let contract = Address(word: UInt256(0x2000))
+let bytecode: [UInt8] = [
+    0x60, 0x2a, 0x5f, 0x52,  // PUSH1 42, PUSH0, MSTORE
+    0x60, 0x20, 0x5f, 0xf3,  // PUSH1 32, PUSH0, RETURN
+]
 
 let state = State()
 state.setAccount(sender, balance: UInt256(1_000_000_000), nonce: 0, code: [])
@@ -171,12 +180,13 @@ tx.sender = sender
 tx.to = contract
 tx.gasLimit = 100_000
 
-let result = evm.transact(tx)      // commits; evm.simulate(tx) discards
-print(result.success, result.gasUsed, Array(evm.output))
-print(state.stateRoot())
+let result = evm.transact(tx)
+let output = Array(evm.output)
+precondition(result.success && output == UInt256(42).bigEndianBytes)
+print(result.success, output.count, UInt256(bigEndianBytes: output))  // true 32 0x2a
 ```
 
-An `EVM` and its `State` are single-threaded. Use one pair per thread.
+`transact` commits state changes. Use `simulate` to discard them. Copy `evm.output` before the next transaction. An `EVM` and its `State` are single-threaded. Use one pair per thread.
 
 ## Scope
 
